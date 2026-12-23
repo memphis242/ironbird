@@ -4473,22 +4473,44 @@ listed as deferred.
 
 ### CI notes (EL8 jobs) and deferrals
 
+What runs when (the comment at the top of `.github/workflows/ci.yml` gives the reasons;
+`tests/test_ci_schedules.py` evaluates every job's `if:` against this table):
+
+| Event | Jobs |
+|---|---|
+| push to a branch other than `main` | none |
+| draft PR | `checks`, `package` |
+| PR ready for review, push to `main` | full set: `checks`, `coverage`, `package`, `cfs`, `el8-checks`, `el8-cfs` |
+| manual (`gh workflow run ci --ref BRANCH`) | full set, `audit`, `el8-audit`; with `-f fuzz=true` also `fuzz` |
+| nightly cron | full set, `fuzz`, `report` |
+| weekly cron | `audit`, `el8-audit`, `report` |
+
+- **`gate`** needs the whole full set and fails unless every job in it succeeded (a skipped job counts
+  as a failure). It is the one check for branch protection to require: its name does not change with
+  the jobs or the matrices. A draft or manual run reports it under another name, so neither can
+  satisfy the requirement.
+- **`report`** (`tools/ci/report-schedule.sh`) keeps one issue per schedule, labelled `scheduled-ci`
+  and assigned to the repository owner: the first failure opens (or reopens) it, later ones rewrite its
+  text without notifying, the next pass closes it. It cannot see a schedule that never ran: GitHub
+  disables the crons of a public repository after 60 days without activity (it emails first).
+- A new push to a PR cancels that PR's running pipeline; no other run is ever cancelled.
+- **No path filters**, on purpose: `README.md` is package metadata and `examples/` is test input, so a
+  "docs only" rule could let a real change past the gate, and a filtered-out workflow never reports
+  its required check. The full set takes about 13 minutes with warm caches.
+- **Actions are pinned to commit SHAs** with a version comment; Dependabot (`.github/dependabot.yml`)
+  moves the pins in one grouped PR a month.
+
 The EL8 container jobs (`.github/workflows/ci.yml`, `tools/ci/`) are guarded by
 `tests/test_ci_el8.py` (parsed-workflow privilege checks with mutation cases, SIGPIPE static
 check over scripts and workflow `run` blocks). Deferred, not done:
 
-- **SHA-pin third-party actions and move to the v5 actions** (checkout, setup-python, cache,
-  upload-artifact are on floating major tags v4/v5). Needs a pinned-SHA table and an update
-  routine (Dependabot for `github-actions`).
-- **Push + pull_request duplicate cFS builds.** Both events run `cfs`/`el8-cfs` for a PR
-  branch, and the cache is per-ref, so the cFS build runs twice. Fix with `on.push.branches:
-  [main]` plus `pull_request`, or a shared cache scoped to the base ref.
 - **The root-only test never runs in CI.** The EL8 jobs are unprivileged on purpose and the
   Ubuntu jobs do not run the cFS root path (`run.sh` started as root dropping to
   `CFS_RUN_UID`, `clean.sh` as root). Needs a dedicated root job or a `sudo`-capable step.
 - **Image digest.** The workflow cannot read the container's own digest from inside it; the
-  digest is only in the runner's "Initialize containers" log. Pinning `image:` by digest
-  (with an update routine) would make runs reproducible.
+  digest is only in the runner's "Initialize containers" log. Pinning `image:` by digest would not
+  make runs reproducible on its own (`el8-setup.sh` installs the current packages from the live dnf
+  repositories), and the pin would need an update routine of its own.
 - **EL8 kernel behaviour** (rmem_max, `/proc/net/udp`, SO_RXQ_OVFL, SELinux, PAM limits) needs
   a real EL8 host or VM runner; containers cannot cover it (README "Supported platforms").
 - **`--ulimit nofile=1024:524288` is unverified in Actions**: the full non-cFS suite passes
@@ -4822,8 +4844,10 @@ CI gates beyond ruff, pyright and the tests (`.github/workflows/ci.yml`):
 - **dependency audit** (weekly cron, `audit` and `el8-audit` jobs, `tools/ci/audit-deps.sh`): pip-audit on
   the pinned dev set and on the runtime set floating inside the `pyproject.toml` ranges. Accepted
   advisories live in `tools/ci/audit-ignore.txt`, each with a reason.
-- The nightly cron runs the ordinary jobs plus `fuzz`; the weekly cron runs only the audit jobs
-  (`tests/test_ci_schedules.py` keeps the cron strings and the job conditions in step).
+- **actionlint** (`checks` job, the `workflow` extra): expressions, job references and action inputs of
+  the workflow, and shellcheck over its `run` blocks.
+- Which event runs which job, the `gate` check and the report on failed scheduled runs: "CI notes (EL8
+  jobs) and deferrals" above.
 
 Deferred (decisions open):
 
@@ -4838,7 +4862,7 @@ Deferred (decisions open):
   with less privilege than the parent (a sandbox), where a key would keep an escaped decoder from
   forging another worker's replies.
 - The audit jobs do not run (even non-gating) on PRs that touch `tools/ci/audit-*`; a manual
-  `workflow_dispatch` run covers them instead, and one must be triggered on this branch before merge.
+  `workflow_dispatch` run covers them instead, and one must be triggered on such a branch before merge.
 
 ### Error-message pass (`quality/error-messages`)
 

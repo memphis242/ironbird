@@ -903,6 +903,17 @@ tools/ci/audit-deps.sh         # pip-audit on the pinned dev set and the floatin
 With no `node` on PATH, pyright downloads the official Node.js build, which needs
 `libatomic.so.1`: on RHEL 8 / Oracle Linux 8 run `dnf install libatomic` first.
 
+When CI runs: a push to a branch without a PR runs nothing; a draft PR runs `checks` and `package`; a PR
+that is ready for review runs everything, summed up in the `gate` check; so does a push to `main`. To
+run everything on a branch without a PR (`-f fuzz=true` adds the nightly fuzzing):
+
+```bash
+gh workflow run ci --ref my/branch
+```
+
+A failing nightly or weekly run opens an issue labelled `scheduled-ci`, which the next passing run closes.
+`actionlint` (`pip install -c constraints-dev.txt '.[workflow]'`) checks an edit to the workflow.
+
 Real-cFS acceptance tests (opt-in, serial, need `tools/cfs/build.sh` first):
 
 ```bash
