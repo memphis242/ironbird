@@ -48,8 +48,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -91,8 +91,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -131,7 +131,7 @@ jobs:
           fi
       - name: Upload coverage report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report
           path: |
@@ -145,8 +145,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -173,8 +173,8 @@ jobs:
       # queues are truncated below the depth of TO_LAB's telemetry pipe (see the sysctl step).
       IRONBIRD_CFS_REQUIRE_FULL_DEPTH: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -188,7 +188,7 @@ jobs:
       # the tests write their own state (cFS run directories, logs) into it.
       - name: Restore cFS checkout and build
         id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CFS_BUILD_DIR }}
           key: cfs-${{ runner.os }}-${{ steps.pin.outputs.commit }}-${{ hashFiles('tools/cfs/build.sh', 'tools/cfs/apps/**', 'tools/cfs/sample_defs/**') }}
@@ -197,7 +197,7 @@ jobs:
         run: tools/cfs/build.sh
       - name: Save cFS checkout and build
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CFS_BUILD_DIR }}
           key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -221,7 +221,7 @@ jobs:
         run: pytest tests/cfs -m cfs -n0 -v -rP --basetemp="$RUNNER_TEMP/pytest"
       - name: Keep cFS console logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cfs-logs
           path: ${{ runner.temp }}/pytest
@@ -268,7 +268,7 @@ jobs:
       - name: Bootstrap for checkout (root)
         shell: bash
         run: dnf -y --setopt=install_weak_deps=False --nodocs install git tar gzip
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install EL8 toolchain and create the CI user (root)
         id: setup
         shell: bash
@@ -344,8 +344,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       - name: Install pip-audit
@@ -377,7 +377,7 @@ jobs:
       - name: Bootstrap for checkout (root)
         shell: bash
         run: dnf -y --setopt=install_weak_deps=False --nodocs install git tar gzip
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install EL8 toolchain and create the CI user (root)
         id: setup
         shell: bash
@@ -443,7 +443,7 @@ jobs:
       - name: Bootstrap for checkout (root)
         shell: bash
         run: dnf -y --setopt=install_weak_deps=False --nodocs install git tar gzip
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install EL8 toolchain and create the CI user (root)
         id: setup
         shell: bash
@@ -473,7 +473,7 @@ jobs:
       - name: Restore cFS checkout and build
         id: cache
         if: steps.setup.outputs.ready == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/ci/cfs-build
           key: cfs-el8-${{ matrix.name }}-${{ steps.pin.outputs.commit }}-${{ steps.pin.outputs.toolchain }}-${{ hashFiles('tools/cfs/build.sh', 'tools/cfs/apps/**', 'tools/cfs/sample_defs/**', 'tools/ci/el8-setup.sh', 'tools/ci/cache-key.sh') }}
@@ -490,7 +490,7 @@ jobs:
           tools/cfs/build.sh
       - name: Save cFS checkout and build
         if: steps.setup.outputs.ready == 'true' && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/ci/cfs-build
           key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -513,7 +513,7 @@ jobs:
           pytest tests/cfs -m cfs -n0 -v -rP --basetemp="$HOME/pytest-cfs"
       - name: Keep cFS console logs on failure
         if: failure() && steps.setup.outputs.ready == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cfs-logs-el8-${{ matrix.name }}
           path: /home/ci/pytest-cfs
@@ -551,8 +551,8 @@ jobs:
           - {target: schema, seconds: 900}       # structure-aware edits of CCDD, config and profile docs
           - {target: grammar, seconds: 300}      # sizes, durations, --split, --from/--to, types
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -565,7 +565,7 @@ jobs:
         run: python -m pip install -c constraints-dev.txt -e '.[dev,fuzz]'
       # Inputs that found new coverage on earlier nights: each night starts from them.
       - name: Restore the corpus
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fuzz-corpus
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -594,13 +594,13 @@ jobs:
             || cp -a "$old" "$IRONBIRD_FUZZ_CORPUS"
       - name: Save the corpus
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fuzz-corpus
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Keep crash inputs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-crashes-${{ matrix.target }}
           path: ${{ runner.temp }}/fuzz-crashes

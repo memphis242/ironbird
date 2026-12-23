@@ -94,3 +94,25 @@ def test_manual_dispatch_runs_the_audit_jobs_but_not_fuzzing() -> None:
     assert "workflow_dispatch" in _triggers()
     every = set(_workflow()["jobs"])
     assert _jobs_run(event="workflow_dispatch", schedule="") == every - NIGHTLY_JOBS
+
+
+def _uses_lines() -> list[str]:
+    return re.findall(r"^\s*(?:- )?uses:\s*(.+?)\s*$", WORKFLOW.read_text(), re.M)
+
+
+def test_every_action_is_pinned_to_a_commit_with_its_version_noted() -> None:
+    """A tag can be moved to other code; a commit cannot. Dependabot (.github/dependabot.yml)
+    moves the pins, and reads the version comment to do it."""
+    steps = [s["uses"] for j in _workflow()["jobs"].values() for s in j["steps"] if "uses" in s]
+    lines = _uses_lines()
+    assert len(lines) == len(steps) > 0
+    loose = [ln for ln in lines if not re.fullmatch(r"[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+", ln)]
+    assert not loose, loose
+
+
+def test_one_action_is_pinned_to_one_commit() -> None:
+    pins: dict[str, set[str]] = {}
+    for line in _uses_lines():
+        action, _, pin = line.partition("@")
+        pins.setdefault("/".join(action.split("/")[:2]), set()).add(pin)
+    assert all(len(found) == 1 for found in pins.values()), pins
