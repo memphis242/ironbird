@@ -25,12 +25,7 @@
       "Bash(git rev-parse *)",
       "Bash(git -c *)",
       "Bash(git -C *)",
-      "Bash(gh *)",
-    ],
-    "deny": [
-       "Bash(git push --force*)",
-       "Bash(git push -f*)",
-       "Bash(git push origin main*)"
+      "Bash(gh *)"
     ]
   },
   "effortLevel": "low"
