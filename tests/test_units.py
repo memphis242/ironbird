@@ -49,7 +49,17 @@ def test_sizes_outside_the_grammar_are_none(text: str) -> None:
 )
 def test_sizes_of_2_to_the_53_bytes_or_more_are_none(text: str) -> None:
     assert units.parse_size(text) is None
-    assert units.suggest_size(text) is None
+    assert units.over_size_limit(text)
+
+
+def test_a_near_miss_is_only_suggested_when_its_size_is_under_the_limit() -> None:
+    assert units.suggest_size("8191 TB") == "8191TiB"
+    assert units.suggest_size("8192 TB") is None
+
+
+@pytest.mark.parametrize("text", ["8191TiB", "64MiB", "64 parsecs", "", "0B", "8192 TiB"])
+def test_only_a_well_formed_size_can_be_over_the_limit(text: str) -> None:
+    assert not units.over_size_limit(text)
 
 
 @pytest.mark.parametrize(

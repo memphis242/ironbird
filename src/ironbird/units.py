@@ -23,9 +23,7 @@ TIB: Final = 1 << 40
 SIZE_LIMIT: Final = 1 << 53
 assert SIZE_LIMIT % TIB == 0
 SIZE_LIMIT_TEXT: Final = f"{SIZE_LIMIT // TIB}TiB"
-SIZE_FORMS: Final = (
-    f"a number of bytes or a string such as '64MiB' (B, KiB, MiB, GiB, TiB) under {SIZE_LIMIT_TEXT}"
-)
+SIZE_FORMS: Final = "a number of bytes or a string such as '64MiB' (B, KiB, MiB, GiB, TiB)"
 DURATION_FORMS: Final = "a string such as '90s', '10min', '24h' or '7d' (more than zero)"
 
 
@@ -39,6 +37,12 @@ def parse_size(text: str) -> int | None:
     size: Final = int(text[: -len(unit)]) * SIZE_UNITS[unit]
     assert size >= 1, text
     return size if size < SIZE_LIMIT else None
+
+
+def over_size_limit(text: str) -> bool:
+    """Whether ``text`` is in the size grammar and is ``SIZE_LIMIT`` bytes or more: a size too
+    large, as opposed to text that is not a size."""
+    return SIZE_RE.fullmatch(text) is not None and parse_size(text) is None
 
 
 def parse_duration(text: str) -> int | None:
