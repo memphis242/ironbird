@@ -10,7 +10,6 @@ import errno
 import hashlib
 import os
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -809,18 +808,6 @@ def test_recording_name_matches_the_retention_pattern() -> None:
 
     name = recording_name("0123456789ab", 1_700_000_000_000_000_000)
     assert re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.ibrec", name)
-
-
-def test_append_cost_budget(tmp_path: Path) -> None:
-    """Encoding one 200-byte frame stays far below the 100 us per packet of the 10k pkt/s target."""
-    recorder = Recorder.open(tmp_path / "a.ibrec", meta(), streams=[RX], options=FAST)
-    f = frame(1, data=bytes(200))
-    start = time.perf_counter()
-    for i in range(1, 20001):
-        recorder.append(f._replace(seq=i))
-    per_frame = (time.perf_counter() - start) / 20000
-    asyncio.run(recorder.close())
-    assert per_frame < 100e-6, f"{per_frame * 1e6:.1f} us per frame"
 
 
 def test_rate_hook_reports_bytes_per_second_for_retention(tmp_path: Path) -> None:

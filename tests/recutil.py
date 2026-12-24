@@ -223,15 +223,26 @@ def write_config(directory: Path, extra: str = "") -> tuple[Path, int, int]:
 
 
 class Proc:
-    """An ``ib`` subprocess with its output in files."""
+    """An ``ib`` subprocess with its output in files; ``preface`` is Python run before ``ib``."""
 
-    def __init__(self, directory: Path, name: str, args: list[str], env: dict[str, str]) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        name: str,
+        args: list[str],
+        env: dict[str, str],
+        *,
+        preface: str = "",
+    ) -> None:
         self.out_path = directory / f"{name}.out"
         self.err_path = directory / f"{name}.err"
         self.out = self.out_path.open("wb")
         self.err = self.err_path.open("wb")
         self.popen = subprocess.Popen(
-            [sys.executable, "-c", CLI_MAIN, *args], stdout=self.out, stderr=self.err, env=env
+            [sys.executable, "-c", preface + CLI_MAIN, *args],
+            stdout=self.out,
+            stderr=self.err,
+            env=env,
         )
 
     @property
@@ -281,6 +292,22 @@ def run_ib(
         check=False,
         cwd=directory,
     )
+
+
+def udp_rx_queued(port: int) -> int:
+    """The bytes (buffer overhead included) waiting unread in the IPv4 socket bound to UDP
+    ``port``. A sender that waits for zero between bursts is paced by the receiver, so it loses
+    nothing however late the receiver runs."""
+    with open("/proc/net/udp") as table:
+        rows = [line.split() for line in table]
+    queued = [int(row[4].split(":")[1], 16) for row in rows if row[1].endswith(f":{port:04X}")]
+    assert queued, f"no udp socket is bound to port {port}"
+    return sum(queued)
+
+
+#: The datagrams a paced sender sends between waits: few enough for the smallest default
+#: ``net.core.rmem_max`` (212992) to hold.
+PACED_BURST = 50
 
 
 def send_datagrams(port: int, datagrams: Sequence[bytes], *, pause: float = 0.0) -> None:
