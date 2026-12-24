@@ -4532,6 +4532,16 @@ check over scripts and workflow `run` blocks). Deferred, not done:
   branches to be up to date.
 - **`main` has no branch protection yet.** `gate` enforces nothing until it is made a required check,
   and a merge queue would need a `merge_group` trigger.
+- **A re-run can report a stale failure.** Re-running an older failed scheduled run opens or reopens a
+  "latest run failed" issue when the newer pass recorded nothing (no issue was open), or when the only
+  issue is an older closed one with a lower recorded run. The script's own "re-run the 'report' job"
+  advice can lead there (run 42 cannot open the issue, 43 passes, someone re-runs 42). The next pass of
+  that schedule closes it: a day later for the nightly, up to a week for the audit.
+- **Not pinned by the tests:** `if:` conditions on individual test steps (such as a `pytest -n auto`
+  step limited to events other than a PR), and how often the crons fire. A change to either passes the
+  tests, so only review of the workflow diff catches it.
+- **A scheduled run cancelled by hand is reported as a failure.** It opens an issue titled "Scheduled
+  CI is failing" whose job list says `cancelled`; the next pass of that schedule closes it.
 
 ### Decisions
 
