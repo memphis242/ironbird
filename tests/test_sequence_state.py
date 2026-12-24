@@ -56,6 +56,7 @@ from ironbird.seqstate import (
     SLOT_BYTES,
     STATE_NAME,
     SequenceStore,
+    SequenceTakeError,
     ahead_at,
     batch_for,
     key_of,
@@ -68,7 +69,7 @@ from ironbird.seqstate import (
 )
 from ironbird.session import Session
 from ironbird.transport import LinkEnd, TransportClosed
-from support.faultfs import FaultFs
+from support.faultfs import FaultFs, Rule
 
 KEY = "fc/command/0x1890"
 BOOT = bytes(range(16))  # the boot id the tests run in (the live corpus is written for it)
@@ -2476,17 +2477,109 @@ def test_a_reset_and_a_lowering_seat_sync_the_live_table_and_a_take_never_does(
     _run(scenario())
 
 
-def test_a_live_table_that_cannot_be_synced_fails_the_reset(tmp_path: Path) -> None:
+def _live_sync(directory: Path) -> Any:
+    """Matches the syncs of the live table as it is now."""
+    live = (directory / LIVE_NAME).stat().st_ino
+    return lambda fd: os.fstat(fd).st_ino == live
+
+
+def test_a_reset_whose_live_table_cannot_be_synced_fails_and_can_be_run_again(
+    tmp_path: Path,
+) -> None:
+    """The durable file keeps the stream until the table is synced, so the second reset finds it
+    and writes its slot again: a sync with nothing written would not reach the disk."""
     fs = FaultFs()
 
     async def scenario() -> None:
         store = _store(tmp_path, fs=fs)
         await _takes(store, 3)
-        live = (tmp_path / LIVE_NAME).stat().st_ino
-        fs.fail("fdatasync", errno.EIO, when=lambda fd: os.fstat(fd).st_ino == live)
+        fs.fail("fdatasync", errno.EIO, when=_live_sync(tmp_path), times=1)
         with pytest.raises(IronbirdError) as info:
             await store.forget("fc")
         assert info.value.code is Code.SEQ_STATE
+        assert KEY in _marks(tmp_path)
+        written = fs.count("pwrite")
+        assert len(await store.forget("fc")) == 1
+        assert fs.count("pwrite") > written
+        assert await _takes(store, 2) == [0, 1]
+        await store.aclose()
+
+    _run(scenario())
+
+
+def test_a_seat_below_a_table_ahead_of_its_file_syncs_the_table(tmp_path: Path) -> None:
+    """A durable file restored from a backup holds a lower ceiling than the live slot: the seat
+    raises the file and still lowers the slot, whose old ceiling must not stay on the disk."""
+    fs, synced = _synced_live_tables(tmp_path)
+
+    async def scenario() -> None:
+        store = _store(tmp_path, fs=fs)
+        await _takes(store, 5 * BLOCK)
+        (tmp_path / STATE_NAME).write_bytes(render_state({KEY: BLOCK}))
+        assert await store.take(KEY, seat=0) == 0
+        ((live_held, durable_held, table),) = synced
+        assert durable_held and not live_held
+        assert seqstate._scan_slots(table[seqstate.HEAD_BYTES :])[KEY] == 1 + BLOCK
+        await store.aclose()
+
+    _run(scenario())
+
+
+def test_a_seat_below_a_file_ahead_of_its_slot_syncs_the_table(tmp_path: Path) -> None:
+    """A seat cut short before its durable write leaves the lowered slot, perhaps unsynced, under
+    the old durable ceiling. The seat that is tried again syncs it."""
+    fs, synced = _synced_live_tables(tmp_path)
+
+    async def scenario() -> None:
+        store = _store(tmp_path, fs=fs)
+        await _takes(store, 5 * BLOCK)
+        assert await store.take(KEY, seat=0) == 0
+        (tmp_path / STATE_NAME).write_bytes(render_state({KEY: 5 * BLOCK}))
+        synced.clear()
+        assert await store.take(KEY, seat=0) == 0
+        assert len(synced) == 1
+        assert _marks(tmp_path)[KEY] == 1 + BLOCK
+        assert await _takes(store, 2) == [1, 2]
+        await store.aclose()
+
+    _run(scenario())
+
+
+class _Killed(BaseException):
+    """Stands for SIGKILL: nothing after it runs but the closing of descriptors."""
+
+
+@pytest.mark.parametrize("what", ["seat", "reset"])
+@pytest.mark.parametrize("file", ["durable", "live"])
+def test_a_kill_while_a_ceiling_is_lowered_leaves_no_count_above_the_durable_one(
+    tmp_path: Path, what: str, file: str
+) -> None:
+    """Killed with the durable file lowered and the live slot not, the next takes went on from
+    the old slot at 320, 321, above the durable 65: a power loss then repeats them."""
+    fs = FaultFs()
+
+    async def scenario() -> None:
+        store = _store(tmp_path, fs=fs)
+        await _takes(store, 5 * BLOCK - 3)
+        if file == "live":
+            fs.rules.append(Rule("fdatasync", exc=_Killed(), times=1, when=_live_sync(tmp_path)))
+        else:  # once the file is replaced, before what follows it
+            renamed = 0
+
+            def rename_at(dir_fd: int, old: str, new: str) -> None:
+                nonlocal renamed
+                fs.real.rename_at(dir_fd, old, new)
+                renamed += new == STATE_NAME
+                if renamed == 1:
+                    raise _Killed
+
+            fs.override("rename_at", rename_at)
+        with pytest.raises(_Killed):
+            await (store.take(KEY, seat=0) if what == "seat" else store.forget("fc"))
+        after = _store(tmp_path)
+        got = await _takes(after, 3)
+        assert max(got) < _marks(tmp_path)[KEY]
+        await after.aclose()
         await store.aclose()
 
     _run(scenario())
@@ -2632,3 +2725,145 @@ def test_a_take_with_a_bound_of_its_own_gives_up_there_and_seats_nothing(tmp_pat
         await store.aclose()
 
     _run(scenario())
+
+
+def _raised(info: Any) -> SequenceTakeError:
+    assert isinstance(info.value, SequenceTakeError) and info.value.code is Code.SEQ_TAKE
+    return info.value
+
+
+def test_a_refused_seat_that_took_effect_says_so_and_is_ledgered(tmp_path: Path) -> None:
+    """With slow syncs a series was refused with "nothing sent" and its stream then moved from
+    300 to 4, with nothing in the ledger."""
+    fs = FaultFs()
+    reports = _Reports()
+
+    async def scenario() -> None:
+        store = _store(tmp_path, reports, fs=fs, wait=0.3)
+        await _takes(store, 300)
+        rule = fs.block("fdatasync", times=1, when=_live_sync(tmp_path))
+        reports.events.clear()
+        with pytest.raises(IronbirdError) as info:
+            await store.take(KEY, seat=3)
+        assert _raised(info).seat_set
+        assert [e["why"] for e in reports.named("sequence.extend")] == ["seat"]
+        assert rule.gate is not None
+        rule.gate.set()
+        await _worker_ends(store)
+        assert len(reports.named("sequence.extend")) == 1  # once, whenever the worker ends
+        assert await _takes(store, 2) == [4, 5]
+        fs.fail("fdatasync", errno.EIO, times=1, when=_live_sync(tmp_path))
+        with pytest.raises(IronbirdError) as info:
+            await store.take(KEY, seat=1)
+        assert _raised(info).seat_set
+        assert await _takes(store, 1) == [2]
+        await store.aclose()
+
+    _run(scenario())
+
+
+async def _worker_ends(store: SequenceStore) -> None:
+    for _ in range(500):
+        if not store._offloop.running:
+            break
+        await asyncio.sleep(0.01)
+    assert not store._offloop.running
+    await asyncio.sleep(0.02)  # what it handed to the loop is delivered
+
+
+def test_a_refused_seat_that_had_not_taken_effect_never_does(tmp_path: Path) -> None:
+    fs = FaultFs()
+    reports = _Reports()
+
+    async def scenario() -> None:
+        store = _store(tmp_path, reports, fs=fs, wait=0.3)
+        await _takes(store, 10)
+        rule = fs.block("fdatasync", times=1)  # the durable file's: the seat is a higher one
+        reports.events.clear()
+        with pytest.raises(IronbirdError) as info:
+            await store.take(KEY, seat=9000)
+        assert not _raised(info).seat_set
+        assert rule.gate is not None
+        rule.gate.set()
+        await _worker_ends(store)
+        assert reports.named("sequence.extend") == []
+        assert _marks(tmp_path)[KEY] == BLOCK  # and no jump to 9000 at the next raise
+        assert await _takes(store, BLOCK) == list(range(10, 10 + BLOCK))
+        rule = fs.block("fdatasync", times=1)
+        with pytest.raises(IronbirdError):
+            await store.take(Y_KEY, seat=5)
+        assert rule.gate is not None
+        rule.gate.set()
+        await _worker_ends(store)
+        assert Y_KEY not in _marks(tmp_path)  # a stream never counted is not left behind
+        await store.aclose()
+
+    _run(scenario())
+
+
+def test_a_seat_followed_by_a_locked_table_is_reported_as_set(tmp_path: Path) -> None:
+    fs = FaultFs()
+
+    async def scenario() -> None:
+        store = _store(tmp_path, fs=fs, wait=0.5)
+        await _takes(store, 1)
+        held: list[int] = []
+
+        def sync(fd: int) -> None:
+            os.fdatasync(fd)
+            if live(fd) and not held:  # the seat is done: another process takes the live lock
+                held.append(os_open_live(tmp_path))
+                fcntl.flock(held[0], fcntl.LOCK_EX)
+
+        live = _live_sync(tmp_path)
+        fs.override("fdatasync", sync)
+        await _takes(store, 3 * BLOCK)
+        try:
+            with pytest.raises(IronbirdError) as info:
+                await store.take(KEY, seat=0)
+        finally:
+            for fd in held:
+                os.close(fd)
+        assert held and _raised(info).seat_set
+        assert await _takes(store, 1) == [1]
+        await store.aclose()
+
+    _run(scenario())
+
+
+def test_a_responder_whose_counts_are_not_ready_does_not_say_that_nothing_was_sent(
+    mock_config_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its replies take their counts later and go out. A `SequenceTakeError` is the error that
+    says that nothing was sent; what is tried again is reported as another."""
+
+    async def refuse(self: Any, kind: str, mids: Any) -> None:
+        raise SequenceTakeError(Code.SEQ_TAKE, "no sequence count", "why")
+
+    monkeypatch.setattr(seqstate.NodeSequences, "preraise", refuse)
+    config = load_config(mock_config_path)
+    ledger = Ledger(tmp_path / "ledger", session_id="t4-session")
+    session = Session(config, role="fc", ledger=ledger, notify=lambda _n: None)
+    seen: list[IronbirdError] = []
+    monkeypatch.setattr(session, "report", lambda error, **_kw: seen.append(error))
+
+    async def scenario() -> None:
+        async with session:
+            await session.respond()
+
+    _run(scenario())
+    (error,) = [e for e in seen if e.code is Code.SEQ_TAKE]
+    assert not isinstance(error, SequenceTakeError)
+
+
+@pytest.mark.parametrize("mid", ["MOCK_NOOP", "6288x"])
+def test_seq_reset_of_an_unconfigured_node_takes_the_mid_as_a_number_only(
+    mock_config_path: Path, tmp_path: Path, mid: str
+) -> None:
+    """A name cannot be looked up without the node's definitions: it was a KeyError."""
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700, exist_ok=True)
+    (state / STATE_NAME).write_bytes(render_state({"old/command/0x1890": 9}))
+    done = _ib(mock_config_path, "seq", "reset", "old", mid)
+    assert done.returncode == 2 and Code.CLI_USAGE.value in done.stderr, done.stderr
+    assert _marks(state) == {"old/command/0x1890": 9}

@@ -1984,10 +1984,17 @@ async def _seq_node(config: SystemConfig, store: SequenceStore, node: str) -> st
 
 
 def _seq_mid(session: Session, node: str, text: str) -> int:
-    """A MID given as a number or as the name of a message of ``node``."""
+    """A MID given as a number or as the name of a message of ``node``; only as a number when
+    the node is not configured, as there are no definitions to look a name up in."""
     try:
         value = parse_ascii_int(text)
     except ValueError:
+        if node not in session.config.nodes:
+            raise IronbirdError(
+                Code.CLI_USAGE,
+                f"MID {text[:40]!r} is not a number, and {node} is not configured, so message "
+                f"names cannot be looked up; give the MID as ib seq show {node} lists it (0x1890)",
+            ) from None
         msg = session.codec_for(node).model.by_name.get(text)
         if msg is None:
             raise IronbirdError(

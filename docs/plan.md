@@ -4484,7 +4484,10 @@ listed as deferred.
       outlives it). Only a reset, and a seat that lowers a ceiling, sync the table (`fdatasync` in the
       worker, under the durable lock and after the live lock is released) before they return: the old
       slot left on the disk would come back as a floor at the rebuild after a power loss (5056 after a
-      reset at 5000).
+      reset at 5000). The slot is lowered and synced *before* the durable file is, so a process killed
+      between the two leaves the slot under the durable ceiling (the stream later skips to that ceiling,
+      up to a step) and never above it; a reset whose sync fails finds the stream again when it is run
+      again, and writes the slot again.
     - *Durable ceiling* (`sequence-state.json`, unchanged v1 format, "next" now meaning the ceiling):
       every count handed out is below it, and it is at most one step above the stream's next count. The
       step is 64 (`BLOCK`) for a single send and a responder; a series sizes it to its demand
@@ -4599,7 +4602,8 @@ listed as deferred.
       creates or changes no file. `reset` drops the chosen streams from the durable file and the live
       table at once (a running `ib respond` sees it on its next reply), sends nothing, and ledgers
       `seq.reset` with what it removed and the next count each had. Bare `ib seq reset` is a usage error
-      (exit 2); a node that is neither configured nor in the stored counts is `IB-CFG-004` (one that left the
+      (exit 2), as is a MID given by name for a node that is not configured (no definitions to look it
+      up in); a node that is neither configured nor in the stored counts is `IB-CFG-004` (one that left the
       configuration is named as `show` lists it, its MIDs by number); `show` warns with the reason when a
       listed node's definitions do not load and its counts are shown unreduced; a MID is a number below 2^32 or a message name of the node;
       nothing stored is not an error. A failure to read or replace the files is `IB-SEQ-003`.
@@ -4641,7 +4645,12 @@ listed as deferred.
       it seats `--sequence` and reserves the first counts (a count taken hours ahead would be passed by
       every send meanwhile); a failure then is the take's coded error, before anything is sent. That take
       waits no longer than the window of the series leaves room for a packet (`SendPlan.last_start_ns`), so
-      a state locked past the window is `IB-SEQ-006` naming the lock, and the stream is not seated; a
+      a state locked past the window is `IB-SEQ-006` naming the lock, and the stream is not seated. A
+      sync slower than the wait is `IB-SEQ-006` too, at any bound: the worker claims the seat right before
+      it writes the slot and the caller withdraws it when it stops waiting, whichever is first, so the
+      message says either that nothing was sent (and the seat is never made) or that `--sequence N` is set
+      all the same, and a seat that was made is in the ledger (`sequence.extend`, why: seat) before the
+      refusal is. A
       window the link open closed is refused before any count is taken; and a window that closes after the
       seat was taken is refused (`IB-CLI-001`) saying that `--sequence N` is set. So the
       durable sync of a seat is never in the last 20 ms before the first slot. `--sequence N` is the first packet's
@@ -4675,9 +4684,19 @@ listed as deferred.
         - *`--sequence N` races a live sender.* The seat is written by the worker before the loop takes
           the lock, so another process can send N+1 before this process sends N. The next count after
           the seat is right in every process; only the wire order of that one packet is unspecified.
-        - *A worker that has the lock as the wait for it ends* still finishes: a series refused at that
-          moment can leave its stream seated, which only `ib seq show` tells. Fix: a
-          seat the caller confirms before the slot is written.
+        - *A refused seat above the durable ceiling whose process ends in the middle.* Its worker was in the
+          sync of the raised durable file when the wait ended. It puts the ceiling back, but a process that
+          exits first leaves it raised: nothing is seated, and at its next raise (or after a power loss)
+          the stream skips to that ceiling, as `ib seq show -v` tells. Fix: close the store only once such a
+          worker has ended, within a bound.
+        - *A sync of the live table that fails* fails the reset (`IB-SEQ-003`: may be incomplete, run it
+          again) or the seat (`IB-SEQ-006`: is set all the same). The seat stays in the live table, the
+          durable file keeps its higher ceiling: a power loss makes the stream skip up to it, never repeat.
+          Fix: none needed on a disk that works; `ib seq reset` or the seat run again writes both.
+        - *A seat over a state file older than the table* (restored from a backup, holding less than the
+          seat's own ceiling) raises the file before it lowers the slot: killed between the two, the slot
+          stays above the durable ceiling, as it was, until the next raise merges them; a power loss before
+          that can repeat counts. Fix: lower the slot to the file's ceiling first.
         - *A damaged durable file, a table of an earlier boot, and a kill between the wipe of the table and
           the durable write* lose what was salvaged: the next count was 0 after 500 sent, with
           `IB-SEQ-001` shown. Fix: write the durable file before wiping the table.

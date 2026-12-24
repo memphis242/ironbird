@@ -274,6 +274,17 @@ def test_an_until_window_the_open_shrank_is_refused_or_smaller() -> None:
         assert info.value.code is Code.CLI_USAGE
 
 
+def test_a_window_is_open_until_half_a_period_after_its_last_slot() -> None:
+    """The last slot of 1 s to 2 s at 100 ms is at 1.9 s, and can be sent until 1.95 s."""
+    flags = {"at": "+1s", "every": "100ms", "until": "+2s"}
+    clock = FakeClock()
+    reports, _ = pace(grid_for(clock, 1_940 * MS, **flags), clock)
+    assert count(reports, pm.Kind.SENT) == 1
+    with pytest.raises(IronbirdError) as info:
+        grid_for(FakeClock(), 1_960 * MS, **flags)
+    assert info.value.code is Code.CLI_USAGE
+
+
 def test_a_timed_packet_of_a_skipped_slot_is_discarded_and_others_are_not() -> None:
     clock = FakeClock()
     grid = grid_for(clock, every="10ms", for_="100ms")
