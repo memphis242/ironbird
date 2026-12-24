@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ironbird import ledger as ledger_module
 from ironbird.cli import main as cli
 from ironbird.errors import Code
 from ironbird.ledger import ExitReport
@@ -35,20 +36,31 @@ def test_a_wait_after_the_signal_gets_only_its_floor(monkeypatch: pytest.MonkeyP
     assert clock.now - started == pytest.approx(0.2, abs=0.001)  # the floor, once
 
 
-def test_a_floor_lets_a_job_that_ends_within_it_count_as_finished() -> None:
+def test_a_floor_lets_a_job_that_ends_within_it_count_as_finished(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = virtual_clock(monkeypatch)
     budget = WaitBudget(5.0, abort=lambda: True)
-    done = threading.Event()
-    threading.Timer(0.1, done.set).start()
-    assert budget.wait(done, floor=0.25)
+    # a job that ends 0.1 s in
+    job = SimpleNamespace(wait=lambda timeout: clock.hang(timeout) or clock.now >= 0.1)
+    assert budget.wait(job, floor=0.25)  # type: ignore[arg-type]
     assert budget.aborted
 
 
-def test_a_signal_during_the_final_write_still_lets_a_quick_disk_finish_it(tmp_path: Path) -> None:
-    rig = Rig(tmp_path)
-    rig.ledger.begin_exit(abort=lambda: True)
+def test_a_signal_during_the_final_write_still_lets_a_quick_disk_finish_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a floor and a budget far above the disk's 0.1 s, so a slow host stays inside them
+    monkeypatch.setattr(ledger_module, "FINAL_WRITE_FLOOR_S", 10.0)
+    rig = Rig(tmp_path, join_timeout_s=30.0)
     rig.ledger.record("action", "last")
     gate = rig.fs.block("write")
-    threading.Timer(0.12, gate.gate.set).start()  # type: ignore[union-attr]
+
+    def signalled() -> bool:  # asked once the exit is waiting for the write
+        threading.Timer(0.1, gate.gate.set).start()  # type: ignore[union-attr]
+        return True
+
+    rig.ledger.begin_exit(abort=signalled)
     report = rig.ledger.finish()
     assert report.unwritten_records == 0 and not report.stalled, report
 

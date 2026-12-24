@@ -20,6 +20,7 @@ from conftest import REPO
 from ironbird.config import RetentionConfig, load_config
 from ironbird.errors import Code
 from ironbird.retnotices import FILE_NAME, Notices
+from recutil import wait_until
 from retutil import make_session
 from support.faultfs import FaultFs, Rule
 from test_retention_service import Rig
@@ -193,7 +194,7 @@ def test_ib_send_goes_out_at_once_when_the_notices_file_hangs(
 
 
 def test_a_hung_disk_at_exit_bounds_the_process_and_a_signal_ends_the_wait_early(
-    mock_config_path: Path, wire: Wire, _isolated_state: Path
+    mock_config_path: Path, wire: Wire, tmp_path: Path, _isolated_state: Path
 ) -> None:
     setup = (
         "fs = FaultFs()\n"
@@ -214,10 +215,19 @@ def test_a_hung_disk_at_exit_bounds_the_process_and_a_signal_ends_the_wait_early
     lines = [x for x in err.splitlines() if "IB-LED" in x]
     assert len(lines) == 1 and "not responding" in lines[0], err
 
+    # a budget the hang (the rule gives up after 30 s) does not reach: only the signal ends the
+    # wait early. The marker says the exit's sync is hung.
+    hung = tmp_path / "hung"
+    setup = (
+        "import pathlib\n"
+        "fs = FaultFs()\n"
+        f"fs.block('fdatasync', when=lambda *_: pathlib.Path({str(hung)!r}).touch() is None)\n"
+        "options = {'fs': fs, 'join_timeout_s': 90.0}\n"
+    )
     interrupted = start_ib(mock_config_path, setup, _isolated_state, *SEND)
     try:
         assert wire.wait(20)
-        time.sleep(1.5)  # inside the exit wait now
+        wait_until(lambda: hung.exists() or interrupted.poll() is not None, timeout=30)
         interrupted_at = time.monotonic()
         interrupted.send_signal(signal.SIGTERM)
         _out, err = interrupted.communicate(timeout=40)
@@ -225,7 +235,9 @@ def test_a_hung_disk_at_exit_bounds_the_process_and_a_signal_ends_the_wait_early
         if interrupted.poll() is None:
             interrupted.kill()
     assert interrupted.returncode == 128 + signal.SIGTERM, err
-    assert time.monotonic() - interrupted_at < 5, "the signal did not end the wait"
+    assert time.monotonic() - interrupted_at < 20, "the signal did not end the wait"
+    # the sync was still hung when the exit gave up on it, so the exit reported it
+    assert any("IB-LED" in x for x in err.splitlines()), err
 
 
 # -- who recovers: long sessions do, a short command only looks ----

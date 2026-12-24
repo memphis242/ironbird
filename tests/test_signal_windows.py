@@ -5,6 +5,7 @@ real CLI in a subprocess, since the process's own signal disposition is what is 
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -435,6 +436,14 @@ ledger.Ledger.close = close
 # -- a signal before any ledger exists ----------------------------------------------------
 
 
+def _holds_open(pid: int, path: Path) -> bool:
+    with contextlib.suppress(OSError):  # the process or a descriptor went meanwhile
+        return any(
+            os.readlink(fd) == str(path.resolve()) for fd in Path(f"/proc/{pid}/fd").iterdir()
+        )
+    return False
+
+
 def test_signal_during_a_fifo_config_read_prints_the_notice(tmp_path: Path) -> None:
     """The signal ends ``_run`` before its ledger exists: ``main`` is the one to announce it."""
     fifo = tmp_path / "fifo.toml"
@@ -449,7 +458,9 @@ def test_signal_during_a_fifo_config_read_prints_the_notice(tmp_path: Path) -> N
         stderr=subprocess.PIPE,
         text=True,
     )
-    time.sleep(2.0)
+    wait_until(  # the handlers are installed and the read is waiting for a writer
+        lambda: proc.poll() is not None or _holds_open(proc.pid, fifo), timeout=60
+    )
     assert proc.poll() is None, proc.communicate()
     proc.send_signal(signal.SIGTERM)
     out, err = proc.communicate(timeout=30)
