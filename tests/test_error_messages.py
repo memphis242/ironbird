@@ -494,6 +494,13 @@ def config_with(tmp_path: Path, old: str, new: str, env: dict[str, str]) -> Path
         ),
         (
             "[nodes.fc]",
+            '[ledger]\nmax_file_bytes = "66461TiB"\n\n[nodes.fc]',
+            "ledger.max_file_bytes",
+            "66461TiB",
+            "1 GiB",
+        ),
+        (
+            "[nodes.fc]",
             '[retention]\nmax_age = "30 days"\n\n[nodes.fc]',
             "retention.max_age",
             "30 days",

@@ -988,6 +988,10 @@ def test_a_flood_of_64k_datagrams_with_a_stalled_consumer_keeps_memory_bounded(
     )
     notices: list[Notice] = []
     datagram, count, queue_bytes = 60000, 4000, 4 * 1024 * 1024
+    # The flood must move far more than the queue holds through ingest, or a leak would not show.
+    # How much of one burst the kernel keeps depends on the machine (a loaded runner drops most
+    # of it), so bursts repeat until enough frames have arrived.
+    needed, max_bursts = 10 * queue_bytes // datagram + 100, 12
 
     class CountingSink:
         frames = 0
@@ -1011,20 +1015,24 @@ def test_a_flood_of_64k_datagrams_with_a_stalled_consumer_keeps_memory_bounded(
             assert address is not None
             io = _source_io(ground)
             before = _rss_kib()
-            sender = await asyncio.create_subprocess_exec(
-                sys.executable, "-c", FLOOD_SENDER, str(address[1]), str(count), str(datagram)
-            )
-            await sender.wait()
             transport = io.transport
-            await _until(lambda: transport.stats().rx_frames == sink.frames)
-            await asyncio.sleep(0.2)  # the socket buffer is empty and ingest has caught up
+            bursts = 0
+            while bursts < max_bursts and transport.stats().rx_frames < needed:
+                sender = await asyncio.create_subprocess_exec(
+                    sys.executable, "-c", FLOOD_SENDER, str(address[1]), str(count), str(datagram)
+                )
+                await sender.wait()
+                bursts += 1
+                await _until(lambda: transport.stats().rx_frames == sink.frames)
+                await asyncio.sleep(0.2)  # the socket buffer is empty and ingest has caught up
             transport.refresh_kernel_drops()
             stats = capture.stats()
             rx_frames = transport.stats().rx_frames
             kernel = transport.stats().kernel_dropped
             result = {
                 "rss_growth_kib": _rss_kib() - before,
-                "sent": count,
+                "sent": count * bursts,
+                "bursts": bursts,
                 "received": rx_frames,
                 "kernel_dropped": kernel,
                 "sink_frames": sink.frames,
@@ -1046,7 +1054,9 @@ def test_a_flood_of_64k_datagrams_with_a_stalled_consumer_keeps_memory_bounded(
     r = _run(main(), timeout=120)
     print(f"\nflood: {r}")
     assert r["longest"] == datagram  # the sinks got whole frames: the cap was 65535
-    assert r["received"] >= 500, f"the flood did not get through ({r['received']} of {count})"
+    assert r["received"] >= needed, (
+        f"the flood did not get through ({r['received']} of {r['sent']} in {r['bursts']} bursts)"
+    )
     assert r["sent"] == r["received"] + r["kernel_dropped"], r  # every datagram is accounted for
     assert r["sink_frames"] == r["offered"] == r["received"]  # the sink saw them all, recorded
     assert r["offered"] == r["shown"] + r["not_shown"], r  # shown + not_shown, nothing else

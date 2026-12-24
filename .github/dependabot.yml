@@ -1,0 +1,19 @@
+# The workflow pins every action to a commit SHA (tests/test_ci_schedules.py enforces it), so
+# nothing changes under CI on its own; this opens one PR a month that moves the pins (and their
+# version comments) forward together. The Python tool versions in constraints-dev.txt are bumped by
+# hand, on purpose (see that file); the weekly audit covers their advisories.
+# GitHub raises Dependabot security alerts only for actions referenced by a semantic version, so
+# these SHA pins get none: a vulnerable pinned action is fixed only by this monthly PR, once the
+# fixed release is past the cooldown.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    # A compromised release is usually found and pulled within days: do not adopt one on day 0.
+    cooldown:
+      default-days: 14
+    groups:
+      actions:
+        patterns: ["*"]

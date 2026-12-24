@@ -40,6 +40,7 @@ from ironbird.recording.writer import (
 )
 from ironbird.sanitize import clean
 from ironbird.session import Route, Session
+from ironbird.units import SIZE_LIMIT, SIZE_LIMIT_TEXT
 
 MAX_ARGV: Final = 64
 MAX_STAGED_EVENTS: Final = 1 << 16  # frames kept between the capture opening and the file
@@ -73,6 +74,8 @@ def parse_split(text: str) -> tuple[int | None, float | None]:
         size = int(number * _SIZE_UNITS[unit])
         if size < MIN_SPLIT_BYTES:
             raise IronbirdError(Code.CLI_USAGE, "--split size must be at least 1 MiB")
+        if size >= SIZE_LIMIT:
+            raise IronbirdError(Code.CLI_USAGE, f"--split size must be under {SIZE_LIMIT_TEXT}")
         return size, None
     if number > 0 and unit in _TIME_UNITS:
         seconds = number * _TIME_UNITS[unit]
