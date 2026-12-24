@@ -15,30 +15,53 @@ name: ci
 # /proc/net/udp, SO_RXQ_OVFL, flock, SysV IPC limits) is NOT EL8's; see README "Supported
 # platforms".
 
-# Schedules (github.event.schedule carries the cron string that fired; the `if:` conditions below
-# repeat these two strings, and tests/test_ci_schedules.py fails if they drift apart):
-#   "17 4 * * *"   nightly: the full push/PR jobs plus `fuzz`
-#   "43 5 * * 1"   weekly (Monday): `audit` and `el8-audit` only, nothing else
-# A manual workflow_dispatch runs the ordinary jobs plus `audit` and `el8-audit`, so an edit to the
-# audit scripts can be exercised before merge instead of first failing on the next weekly run.
-# A new advisory can land at any time, so the dependency audit must not gate a push or PR on
-# something unrelated to the change; it runs on its own clock and fails loudly there.
+# What runs when (the `if:` conditions below implement this table; tests/test_ci_schedules.py
+# evaluates them and fails if they drift from it or from the two cron strings):
+#   push to a branch     nothing. Work in progress may be broken; CI has no opinion on it until
+#                        there is a PR. To run the pipeline anyway: `gh workflow run ci --ref BRANCH`
+#   draft PR             `checks` and `package`
+#   PR ready for review  the full set: checks, coverage, package, cfs, el8-checks, el8-cfs
+#   push to main         the full set; it also fills the caches PRs restore from (a PR can read
+#                        main's caches, but not another PR's)
+#   workflow_dispatch    the full set plus `audit` and `el8-audit`, so an edit to the audit scripts
+#                        can be exercised before merge; plus `fuzz` when its input is ticked
+#   "17 4 * * *"         nightly, on main: the full set plus `fuzz`. The full set is repeated on an
+#                        unchanged main because what it runs on (runner and EL8 images,
+#                        unpinned transitive packages) changes, and to keep main's caches from
+#                        expiring (GitHub drops those unused for 7 days)
+#   "43 5 * * 1"         weekly (Monday), on main: `audit` and `el8-audit` only. A new advisory can
+#                        land at any time, so the audit must not gate a PR on something
+#                        unrelated to the change
+# `gate` sums up the full set in one check, for branch protection. `report` turns a failing
+# schedule, which has no PR to show up on, into a GitHub issue.
+#
+# There is deliberately no path filter: README.md is package metadata and examples/ is test input, so
+# "docs only" is not a safe guess, and a filtered-out workflow never reports its required check.
 
 on:
   push:
+    branches: [main]
   pull_request:
-  workflow_dispatch:  # manual run: the ordinary jobs plus the audit jobs
+    # The default types plus ready_for_review: leaving draft adds the jobs a draft skips.
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      fuzz:
+        description: Also run the nightly fuzz jobs (about 20 minutes)
+        type: boolean
+        default: false
   schedule:
-    - cron: "17 4 * * *"  # nightly fuzzing
-    - cron: "43 5 * * 1"  # weekly dependency-vulnerability audit
+    - cron: "17 4 * * *"  # nightly: the full set and fuzzing
+    - cron: "43 5 * * 1"  # weekly: dependency-vulnerability audit
 
 permissions:
   contents: read
 
 concurrency:
-  # The schedule is part of the key: the weekly audit must not cancel a running nightly (or the
-  # reverse); on a push or PR the schedule is empty and the key is just the ref.
-  group: ci-${{ github.ref }}-${{ github.event.schedule }}
+  # A new push to a PR cancels that PR's running pipeline. Every other run gets a group of its own
+  # (its run id), so it is never cancelled: each commit on main keeps its result, and the nightly and
+  # the weekly audit cannot cancel each other.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -48,8 +71,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -57,11 +80,23 @@ jobs:
             pyproject.toml
             constraints-dev.txt
       - name: Install
-        run: python -m pip install -c constraints-dev.txt -e '.[dev,fuzz]'
+        run: python -m pip install -c constraints-dev.txt -e '.[dev,fuzz,workflow]'
       - name: Lint
         run: |
           ruff check .
           ruff format --check .
+      # Expressions and job references, plus shellcheck (preinstalled on the runner) over the `run`
+      # blocks whose shell is bash or sh. actionlint knows an action's inputs by its exact
+      # `owner/repo@ref`, so it checks none for the SHA-pinned actions here, and it skips the steps
+      # under the EL8 jobs' `setpriv` shell. tests/test_ci_schedules.py pins action inputs and step
+      # outputs. Without shellcheck on PATH actionlint drops that rule silently, hence the check.
+      - name: Workflow lint (actionlint)
+        run: |
+          command -v shellcheck >/dev/null || {
+            echo "::error title=actionlint::shellcheck is not on PATH, so the run blocks would go unchecked; install it on this runner"
+            exit 1
+          }
+          actionlint
       - name: Type check
         run: |
           PYRIGHT_PYTHON_DEBUG=1 pyright --version  # logs which Node pyright runs on
@@ -87,12 +122,12 @@ jobs:
   # needs a cFS build; the `cfs` job runs them), and benchmarks are disabled by the script.
   coverage:
     name: coverage (branch, fail_under)
-    if: github.event.schedule != '43 5 * * 1'  # not the weekly audit
+    if: github.event.schedule != '43 5 * * 1' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -131,7 +166,7 @@ jobs:
           fi
       - name: Upload coverage report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report
           path: |
@@ -145,8 +180,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -163,7 +198,7 @@ jobs:
 
   cfs:
     name: real cFS acceptance
-    if: github.event.schedule != '43 5 * * 1'  # not the weekly audit
+    if: github.event.schedule != '43 5 * * 1' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -173,8 +208,8 @@ jobs:
       # queues are truncated below the depth of TO_LAB's telemetry pipe (see the sysctl step).
       IRONBIRD_CFS_REQUIRE_FULL_DEPTH: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -188,7 +223,7 @@ jobs:
       # the tests write their own state (cFS run directories, logs) into it.
       - name: Restore cFS checkout and build
         id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CFS_BUILD_DIR }}
           key: cfs-${{ runner.os }}-${{ steps.pin.outputs.commit }}-${{ hashFiles('tools/cfs/build.sh', 'tools/cfs/apps/**', 'tools/cfs/sample_defs/**') }}
@@ -197,7 +232,7 @@ jobs:
         run: tools/cfs/build.sh
       - name: Save cFS checkout and build
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CFS_BUILD_DIR }}
           key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -221,7 +256,7 @@ jobs:
         run: pytest tests/cfs -m cfs -n0 -v -rP --basetemp="$RUNNER_TEMP/pytest"
       - name: Keep cFS console logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cfs-logs
           path: ${{ runner.temp }}/pytest
@@ -242,7 +277,7 @@ jobs:
   # the container the setup step prints the release package and toolchain versions.
   el8-checks:
     name: EL8 ${{ matrix.name }} - lint, types, tests
-    if: github.event.schedule != '43 5 * * 1'  # not the weekly audit
+    if: github.event.schedule != '43 5 * * 1' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -268,7 +303,7 @@ jobs:
       - name: Bootstrap for checkout (root)
         shell: bash
         run: dnf -y --setopt=install_weak_deps=False --nodocs install git tar gzip
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install EL8 toolchain and create the CI user (root)
         id: setup
         shell: bash
@@ -336,16 +371,15 @@ jobs:
 
   audit:
     name: dependency vulnerability audit
-    # The weekly schedule only (see the comment at the top): fails the run, and so notifies the
-    # repository's watchers, when a pinned dev dependency or a runtime dependency (floating
+    # Weekly and manual runs only (see the comment at the top): fails when a pinned dev dependency or a runtime dependency (floating
     # inside the pyproject ranges) has a known advisory. Accepted advisories, each with its
     # reason, live in tools/ci/audit-ignore.txt.
     if: github.event.schedule == '43 5 * * 1' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       - name: Install pip-audit
@@ -377,7 +411,7 @@ jobs:
       - name: Bootstrap for checkout (root)
         shell: bash
         run: dnf -y --setopt=install_weak_deps=False --nodocs install git tar gzip
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install EL8 toolchain and create the CI user (root)
         id: setup
         shell: bash
@@ -407,7 +441,7 @@ jobs:
 
   el8-cfs:
     name: EL8 ${{ matrix.name }} - real cFS acceptance
-    if: github.event.schedule != '43 5 * * 1'  # not the weekly audit
+    if: github.event.schedule != '43 5 * * 1' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -443,7 +477,7 @@ jobs:
       - name: Bootstrap for checkout (root)
         shell: bash
         run: dnf -y --setopt=install_weak_deps=False --nodocs install git tar gzip
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install EL8 toolchain and create the CI user (root)
         id: setup
         shell: bash
@@ -473,7 +507,7 @@ jobs:
       - name: Restore cFS checkout and build
         id: cache
         if: steps.setup.outputs.ready == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/ci/cfs-build
           key: cfs-el8-${{ matrix.name }}-${{ steps.pin.outputs.commit }}-${{ steps.pin.outputs.toolchain }}-${{ hashFiles('tools/cfs/build.sh', 'tools/cfs/apps/**', 'tools/cfs/sample_defs/**', 'tools/ci/el8-setup.sh', 'tools/ci/cache-key.sh') }}
@@ -490,7 +524,7 @@ jobs:
           tools/cfs/build.sh
       - name: Save cFS checkout and build
         if: steps.setup.outputs.ready == 'true' && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/ci/cfs-build
           key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -513,7 +547,7 @@ jobs:
           pytest tests/cfs -m cfs -n0 -v -rP --basetemp="$HOME/pytest-cfs"
       - name: Keep cFS console logs on failure
         if: failure() && steps.setup.outputs.ready == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cfs-logs-el8-${{ matrix.name }}
           path: /home/ci/pytest-cfs
@@ -525,9 +559,10 @@ jobs:
 
   fuzz:
     name: fuzz ${{ matrix.target }}
-    # Scheduled only: coverage-guided fuzzing is too slow for every push. One runner per harness,
-    # in parallel; every harness in tools/fuzz must be listed (tests/test_fuzz_harnesses.py).
-    if: github.event.schedule == '17 4 * * *'
+    # Nightly, or on request (`gh workflow run ci --ref BRANCH -f fuzz=true`): coverage-guided fuzzing
+    # is too slow for every PR. One runner per harness, in parallel; every harness in tools/fuzz
+    # must be listed (tests/test_fuzz_harnesses.py).
+    if: github.event.schedule == '17 4 * * *' || inputs.fuzz
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -551,8 +586,8 @@ jobs:
           - {target: schema, seconds: 900}       # structure-aware edits of CCDD, config and profile docs
           - {target: grammar, seconds: 300}      # sizes, durations, --split, --from/--to, types
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -565,7 +600,7 @@ jobs:
         run: python -m pip install -c constraints-dev.txt -e '.[dev,fuzz]'
       # Inputs that found new coverage on earlier nights: each night starts from them.
       - name: Restore the corpus
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fuzz-corpus
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -594,14 +629,65 @@ jobs:
             || cp -a "$old" "$IRONBIRD_FUZZ_CORPUS"
       - name: Save the corpus
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fuzz-corpus
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Keep crash inputs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-crashes-${{ matrix.target }}
           path: ${{ runner.temp }}/fuzz-crashes
           if-no-files-found: ignore
+
+  # The one check to require in branch protection: its name stays the same when jobs or matrix
+  # entries change. It runs even when a job it needs failed or was cancelled (`always()`), because
+  # GitHub counts a skipped required check as passed. A draft or manual run reports under another
+  # name, so only the full set on a PR (or main) produces a check called `gate`.
+  gate:
+    name: gate${{ github.event.pull_request.draft && ' (draft, reduced set)' || github.event_name == 'workflow_dispatch' && ' (manual)' || '' }}
+    if: always() && github.event_name != 'schedule'
+    needs: [checks, coverage, package, cfs, el8-checks, el8-cfs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every needed job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          # Only a draft may have skipped jobs; anywhere else a skipped job is a gap in the gate.
+          DRAFT: ${{ github.event.pull_request.draft == true }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          # -e: false, null and no output at all (an empty NEEDS) fail the step.
+          jq -e --argjson draft "$DRAFT" \
+            'length > 0 and all(.[]; .result == "success" or ($draft and .result == "skipped"))' \
+            <<<"$NEEDS" >/dev/null || {
+            echo "::error title=gate::a needed job did not succeed (results above); open it in this run"
+            exit 1
+          }
+
+  # A scheduled run belongs to no PR, so a red one is easy to miss. One issue per schedule, assigned to
+  # the repository owner: opened by the first failure, rewritten (without a notification) by the
+  # following ones, closed by the next pass. A re-run of a run older than the one the issue records
+  # changes nothing. It runs even when a job failed, timed out or was cancelled (`always()`), so a
+  # scheduled run cancelled by hand opens the issue too.
+  report:
+    name: report the scheduled run
+    if: always() && github.event_name == 'schedule'
+    needs: [checks, coverage, package, cfs, el8-checks, el8-cfs, audit, el8-audit, fuzz]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read  # the names and links of the failed jobs
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NEEDS: ${{ toJSON(needs) }}
+          SCHEDULE: ${{ github.event.schedule == '43 5 * * 1' && 'weekly audit' || 'nightly' }}
+        run: tools/ci/report-schedule.sh "$SCHEDULE"

@@ -38,6 +38,7 @@ package = [
     "build>=1.2,<2",
     "twine>=5,<8",
 ]
+workflow = ["actionlint-py>=1.7,<2"]  # lints .github/workflows (the CI `checks` job)
 # constraints-dev.txt pins the exact tool versions CI installs with (pip install -c ...).
 
 [project.scripts]
