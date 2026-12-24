@@ -4485,9 +4485,12 @@ listed as deferred.
       worker, under the durable lock and after the live lock is released) before they return: the old
       slot left on the disk would come back as a floor at the rebuild after a power loss (5056 after a
       reset at 5000). The slot is lowered and synced *before* the durable file is, so a process killed
-      between the two leaves the slot under the durable ceiling (the stream later skips to that ceiling,
-      up to a step) and never above it; a reset whose sync fails finds the stream again when it is run
-      again, and writes the slot again.
+      between the two leaves the slot under the durable ceiling and never above it. The stream then
+      counts on from the lowered slot and, at its next raise, skips to the old durable ceiling, however
+      far above that is (a `--sequence 3` interrupted over a stream at 15000 sends 4..35, then 15065;
+      after an interrupted reset `ib seq show` says 0 and the next packet can carry the old ceiling).
+      Running the reset or the seat again finishes it; a reset whose sync fails finds the stream again
+      when it is run again, and writes the slot again.
     - *Durable ceiling* (`sequence-state.json`, unchanged v1 format, "next" now meaning the ceiling):
       every count handed out is below it, and it is at most one step above the stream's next count. The
       step is 64 (`BLOCK`) for a single send and a responder; a series sizes it to its demand
@@ -4649,8 +4652,8 @@ listed as deferred.
       sync slower than the wait is `IB-SEQ-006` too, at any bound: the worker claims the seat right before
       it writes the slot and the caller withdraws it when it stops waiting, whichever is first, so the
       message says either that nothing was sent (and the seat is never made) or that `--sequence N` is set
-      all the same, and a seat that was made is in the ledger (`sequence.extend`, why: seat) before the
-      refusal is. A
+      all the same, and a seat that was made is in the ledger (`sequence.extend`, why: seat), as a rule
+      before the refusal is (see the deferrals). A
       window the link open closed is refused before any count is taken; and a window that closes after the
       seat was taken is refused (`IB-CLI-001`) saying that `--sequence N` is set. So the
       durable sync of a seat is never in the last 20 ms before the first slot. `--sequence N` is the first packet's
@@ -4691,8 +4694,18 @@ listed as deferred.
           worker has ended, within a bound.
         - *A sync of the live table that fails* fails the reset (`IB-SEQ-003`: may be incomplete, run it
           again) or the seat (`IB-SEQ-006`: is set all the same). The seat stays in the live table, the
-          durable file keeps its higher ceiling: a power loss makes the stream skip up to it, never repeat.
-          Fix: none needed on a disk that works; `ib seq reset` or the seat run again writes both.
+          durable file keeps its higher ceiling: at its next raise, or after a power loss, the stream
+          skips up to it, never repeats. Fix: none needed on a disk that works; `ib seq reset` or the seat
+          run again writes both.
+        - *A seat whose slot write fails after it was claimed* is reported as set when it is not: the
+          worker claims the seat right before it writes the slot, so a write error there (an injected EIO:
+          72 of 3000 runs) still says `--sequence N` is set. The next send then counts on from the old
+          value, as `ib seq show` tells. Fix: claim after the write, or say "may be set".
+        - *The ledger record of a seat can follow its refusal.* `sequence.extend` (why: seat) is appended
+          by the worker after the claim, and the caller can raise the refusal first (1 of about 3000 runs);
+          the record is lost if ib exits in between. Fix: append the record at the claim.
+        - *Tests do not pin the claim of a lowering seat or of a reset*: ignoring it there leaves
+          `tests/test_sequence_state.py` passing.
         - *A seat over a state file older than the table* (restored from a backup, holding less than the
           seat's own ceiling) raises the file before it lowers the slot: killed between the two, the slot
           stays above the durable ceiling, as it was, until the next raise merges them; a power loss before

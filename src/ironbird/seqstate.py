@@ -1259,7 +1259,7 @@ class SequenceTakeError(IronbirdError):
             ""
             if seat is None
             else f", but --sequence {seat} is set, not yet safe from a power loss: the next send "
-            "counts on from it"
+            "counts on from it, and the stream can skip ahead later; run it again to finish"
         )
         super().__init__(code, f"{what}; nothing sent{but} ({hint})", details, cause)
         self._what: Final = what
