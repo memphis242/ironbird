@@ -14,6 +14,7 @@ import time
 import weakref
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -299,12 +300,17 @@ def test_a_capped_read_gives_what_open_and_read_give(tmp_path: Path) -> None:
         fsops.read_capped(tmp_path / "missing", 10)
 
 
-def test_an_owed_signal_is_acted_on_before_a_wait_starts(delivering: list[int]) -> None:
+def test_an_owed_signal_is_acted_on_before_a_wait_starts(
+    delivering: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slept: list[float] = []
+    monkeypatch.setattr(
+        sigmask, "time", SimpleNamespace(monotonic=time.monotonic, sleep=slept.append)
+    )
     _hup()
-    started = time.monotonic()
     with pytest.raises(Interrupted):
         sigmask.sleep(60)
-    assert time.monotonic() - started < sigmask.WAIT_SLICE_S
+    assert not slept  # not one slice was slept first
 
 
 def test_inside_a_held_scope_a_wait_runs_to_its_end(delivering: list[int]) -> None:

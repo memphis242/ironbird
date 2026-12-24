@@ -22,7 +22,7 @@ from ironbird.config import load_config
 from ironbird.ledger import Ledger
 from ironbird.session import Session
 from ledgerutil import session_records
-from recutil import CLI_MAIN, frame, record, write_config
+from recutil import CLI_MAIN, frame, record, wait_until, write_config
 from retutil import make_reserve, make_session, reserve_header, sid
 
 
@@ -79,7 +79,10 @@ def test_sigterm_ends_record_with_a_fifo_config(tmp_path: Path) -> None:
             stderr=e,
         )
         try:
-            time.sleep(3.0)
+            wait_until(  # in the loop, the configuration read and the handlers installed
+                lambda: "recording: listening on" in err.read_text() or proc.poll() is not None,
+                timeout=60,
+            )
             assert proc.poll() is None, err.read_text()
             proc.send_signal(signal.SIGTERM)
             code = proc.wait(timeout=10)
@@ -146,19 +149,22 @@ m._usage_error = _usage_error
 
 
 def test_sigterm_during_a_hung_ledger_open_is_not_held_for_the_open_wait(tmp_path: Path) -> None:
-    """The open wait ends at a slice once a signal is owed. The exit's own budget is lowered to
-    keep the bound small; without the sliced wait the command would sit out the whole hang."""
+    """The open wait ends at a slice once a signal is owed: the command is over while the open
+    still hangs. Without the sliced wait the command would sit out the whole 30 s hang. The
+    exit's own budget is lowered, so the close does not wait long for the hung writer."""
     hook = """
 import os, time
 from pathlib import Path
 import ironbird.cli.main as m
 import ironbird.ledgerstore as ls
 m.LEDGER_OPTIONS["join_timeout_s"] = 0.3
+m.LEDGER_OPTIONS["open_timeout_s"] = 60.0  # beyond the hang: only the signal ends the wait early
 MARK = Path(os.environ["IB_MARK"])
 _orig = ls.LedgerStore._open_steps
 def _open_steps(self):
     MARK.touch()
-    time.sleep(4.5)   # a hung state directory
+    time.sleep(30)   # a hung state directory
+    Path(str(MARK) + ".opened").touch()
     return _orig(self)
 ls.LedgerStore._open_steps = _open_steps
 """
@@ -182,12 +188,10 @@ ls.LedgerStore._open_steps = _open_steps
         assert time.monotonic() < deadline and proc.poll() is None
         time.sleep(0.01)
     time.sleep(0.1)
-    began = time.monotonic()
     proc.send_signal(signal.SIGTERM)
     _, err = proc.communicate(timeout=60)
-    took = time.monotonic() - began
     assert proc.returncode == 143, err
-    assert took < 2.5, f"SIGTERM took {took:.2f} s to end the command"
+    assert not Path(f"{mark}.opened").exists(), "the command sat out the hung open"
 
 
 def test_wait_event_ends_at_a_slice_when_a_signal_is_owed() -> None:
@@ -213,16 +217,18 @@ def test_wait_event_ends_at_a_slice_when_a_signal_is_owed() -> None:
 
 def test_sigterm_during_a_prune_recovery_copy_ends_it_within_a_block(tmp_path: Path) -> None:
     hook = """
-import os, time
+import os, signal
 from pathlib import Path
 import ironbird.fsops as fsops
 MARK = Path(os.environ["IB_MARK"])
 _orig = fsops.FileSystem.write
 def write(self, fd, data):
     r = _orig(self, fd, data)
-    if len(data) >= 1 << 20:      # a block of the salvage copy: a slow file server
-        MARK.touch()
-        time.sleep(0.25)
+    if len(data) >= 1 << 20:      # a block of the salvage copy
+        with MARK.open("ab") as mark:
+            mark.write(b".")      # one byte per block written
+        if MARK.stat().st_size == 1:
+            os.kill(os.getpid(), signal.SIGTERM)  # during the copy, after its first block
     return r
 fsops.FileSystem.write = write
 """
@@ -236,23 +242,16 @@ fsops.FileSystem.write = write
     reserve = make_reserve(state, 1, 1, body, now=now, pad_to=len(body) + (8 << 20))
     mark = tmp_path / "mark"
     env = {"PATH": "/usr/bin:/bin", "IRONBIRD_STATE_DIR": str(state), "IB_MARK": str(mark)}
-    proc = subprocess.Popen(
+    done = subprocess.run(
         [sys.executable, "-c", hook + CLI_MAIN, "ledger", "prune", "--dry-run"],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
+        timeout=120,
+        check=False,
     )
-    deadline = time.monotonic() + 30
-    while not mark.exists():
-        assert time.monotonic() < deadline and proc.poll() is None, proc.communicate()
-        time.sleep(0.01)
-    began = time.monotonic()
-    proc.send_signal(signal.SIGTERM)
-    _, err = proc.communicate(timeout=120)
-    took = time.monotonic() - began
-    assert proc.returncode == 143, err
-    assert took < 1.5, f"SIGTERM took {took:.2f} s"
+    assert done.returncode == 143, done.stderr
+    assert mark.stat().st_size == 1, f"{mark.stat().st_size} blocks: the copy went on"
     leftovers = [
         p.name for p in state.iterdir() if p.name.endswith(".tmp") or p.name.startswith(".")
     ]
