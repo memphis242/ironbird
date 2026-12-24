@@ -550,12 +550,11 @@ def test_tail_of_a_burst_is_scanned_once_after_the_traffic_stops(
 def test_proc_scan_without_the_kernel_counter_runs_off_the_loop_once_per_tick(
     run_session: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    probe = ScanProbe(delay=0.15)
+    probe = ScanProbe(delay=1.0)  # far above the largest gap allowed below
     monkeypatch.setattr(udp, "read_proc_drops", probe)
     monkeypatch.setattr(UdpTransport, "_tune_listener", lambda self, sock: None)
     monkeypatch.setattr("ironbird.session.TICK_S", 0.05)
     gaps: list[float] = []
-    scans: list[int] = []
     overlap: list[int] = []
 
     async def beat() -> None:
@@ -570,16 +569,18 @@ def test_proc_scan_without_the_kernel_counter_runs_off_the_loop_once_per_tick(
         listener = await ground.listen("fc")
         assert not transport_of(listener).overflow_counter_active
         heartbeat = asyncio.ensure_future(beat())
-        await asyncio.sleep(1.0)
+        async with asyncio.timeout(20):
+            while len(probe.threads) < 2:  # the second starts once the first is done
+                await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)  # the heartbeat records its last gap
         heartbeat.cancel()
-        scans.append(len(probe.threads))
         overlap.append(probe.max_running)  # the close-time scan may overlap a tick's
         await listener.close()
 
     run_session(scenario)
     assert all(t is not threading.main_thread() for t in probe.threads)
-    assert scans[0] >= 2 and overlap == [1]
-    assert max(gaps) < 0.1, f"the loop stalled for {max(gaps):.3f} s"
+    assert overlap == [1]
+    assert max(gaps) < 0.5, f"the loop stalled for {max(gaps):.3f} s"
 
 
 # -- 7: relative IRONBIRD_STATE_DIR --
