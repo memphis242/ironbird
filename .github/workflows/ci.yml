@@ -85,10 +85,18 @@ jobs:
         run: |
           ruff check .
           ruff format --check .
-      # Expressions, job references and action inputs, plus shellcheck (preinstalled on the
-      # runner) over the `run` blocks.
+      # Expressions and job references, plus shellcheck (preinstalled on the runner) over the `run`
+      # blocks whose shell is bash or sh. actionlint knows an action's inputs by its exact
+      # `owner/repo@ref`, so it checks none for the SHA-pinned actions here, and it skips the steps
+      # under the EL8 jobs' `setpriv` shell. tests/test_ci_schedules.py pins action inputs and step
+      # outputs. Without shellcheck on PATH actionlint drops that rule silently, hence the check.
       - name: Workflow lint (actionlint)
-        run: actionlint
+        run: |
+          command -v shellcheck >/dev/null || {
+            echo "::error title=actionlint::shellcheck is not on PATH, so the run blocks would go unchecked; install it on this runner"
+            exit 1
+          }
+          actionlint
       - name: Type check
         run: |
           PYRIGHT_PYTHON_DEBUG=1 pyright --version  # logs which Node pyright runs on
@@ -661,10 +669,12 @@ jobs:
 
   # A scheduled run belongs to no PR, so a red one is easy to miss. One issue per schedule, assigned to
   # the repository owner: opened by the first failure, rewritten (without a notification) by the
-  # following ones, closed by the next pass.
+  # following ones, closed by the next pass. Re-running an older run changes nothing. It runs even when
+  # a job failed, timed out or was cancelled (`always()`), so a scheduled run cancelled by hand opens
+  # the issue too.
   report:
     name: report the scheduled run
-    if: "!cancelled() && github.event_name == 'schedule'"
+    if: always() && github.event_name == 'schedule'
     needs: [checks, coverage, package, cfs, el8-checks, el8-cfs, audit, el8-audit, fuzz]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
