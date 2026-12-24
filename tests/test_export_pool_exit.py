@@ -235,6 +235,7 @@ def test_a_write_that_fails_part_way_ends_the_export_promptly_with_the_status_of
         )
         # only a whole export leaves an output; a failed one leaves nothing behind
         assert out.exists() == (done.returncode == 0) and not list(directory.glob(".out-*"))
+        out.unlink(missing_ok=True)  # another whole export writes to the same name
         return done.returncode, done.stderr, took
 
     status, message, _ = failing("1", 1 << 20)
