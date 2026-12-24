@@ -2718,7 +2718,8 @@ Deliverables
   otherwise a directory with `<message>.csv` per message plus `malformed.csv` (seq, time,
   stream, MID, code, offset, reason, hex), so malformed evidence is exported too.
   Columns: `rx_time_utc` (ISO 8601, microseconds), `rx_time_ns`, `seq`, `node`, `link`,
-  `mid`, optional header fields (and `pkt_time_utc` once 2i adds epochs), then payload
+  `mid`, optional header fields (a `pkt_time_utc` column is not implemented, see Deferred
+  below), then payload
   fields in CCDD order. Enum fields export labels (`--raw-enums` for numbers); floats
   use shortest round-trip `repr`; arrays (2j) are one cell `[1 2 3]`.
 - `text` is the `listen` line format; `jsonl` is the `listen --format json` record.
@@ -2899,7 +2900,8 @@ Deliverables (each a profile key, validated with `IB-HDR-002` and file context)
   (`ib send ... --header field=N`); precedence send > message > profile default; names
   must be input fields of that profile and values must fit.
 - Configurable time epoch: `[time] epoch = "1980-01-06T00:00:00Z"`, `leap_seconds = N`;
-  `Header.time_ns` (UTC) on decode for filters (`htime`) and exports (`pkt_time_utc`).
+  `Header.time_ns` (UTC) on decode for filters (`htime`); the export column `pkt_time_utc` is not
+  implemented (see the export deferrals of 2h).
 - `HeaderProfile.length_window` and `frame_length(prefix) -> int | None` (None: need more
   bytes) for stream framing in 2k.
 - Codec rejects `mid_bits > 32` (S1).
