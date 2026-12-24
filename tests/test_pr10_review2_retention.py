@@ -225,16 +225,17 @@ def _long_rig(tmp_path: Path) -> tuple[Ledger, Retention, FaultFs, Path]:
     return ledger, retention, fs, state
 
 
-def _finish_on_virtual_clock(retention: Retention, monkeypatch: pytest.MonkeyPatch) -> None:
-    """``retention.finish()`` while its scan thread hangs, the waits timed by a virtual clock."""
+def _finish_on_virtual_clock(
+    retention: Retention, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``retention.finish()`` while its scan thread hangs, the waits timed by a virtual clock:
+    of the exit's 1.0 s it takes half, and it waits nowhere beside the budget."""
     with monkeypatch.context() as patched:
         clock = virtual_clock(patched)
         patched.setattr(retention._thread, "join", clock.hang)
         retention.finish()
-
-
-def _assert_half_the_budget_is_left(ledger: Ledger) -> None:
-    budget = ledger.wait_budget  # of 1.0 s: retention took its half, no more
+    assert clock.now == pytest.approx(0.5, abs=0.001), clock.now
+    budget = ledger.wait_budget
     assert budget is not None and budget.left == pytest.approx(0.5, abs=0.001)
 
 
@@ -258,8 +259,7 @@ def test_a_scan_that_outlives_the_exit_wait_writes_its_own_recovered_record(
     ledger.record("action", "x")
     retention.start()
     assert gate.entered.wait(10)  # the scan thread is inside the copy
-    _finish_on_virtual_clock(retention, monkeypatch)  # gives up after its share
-    _assert_half_the_budget_is_left(ledger)
+    _finish_on_virtual_clock(retention, ledger, monkeypatch)  # gives up after its share
     ledger.finish()
     ledger.close()
     gate.gate.set()  # type: ignore[union-attr]
@@ -309,8 +309,7 @@ def test_a_rename_that_outlives_the_exit_wait_is_abandoned_and_said_so(
     ledger.record("action", "x")
     retention.start()
     assert gate.entered.wait(10)  # the scan thread is inside the commit of the reserve
-    _finish_on_virtual_clock(retention, monkeypatch)  # waits its share for a step under way
-    _assert_half_the_budget_is_left(ledger)
+    _finish_on_virtual_clock(retention, ledger, monkeypatch)  # waits its share for a step under way
     ledger.finish()
     ledger.close()
     gate.gate.set()  # type: ignore[union-attr]
@@ -348,8 +347,7 @@ def test_the_exit_leaves_the_ledger_its_share_of_the_budget(
     ledger.begin_exit()
     retention.start()
     assert gate.entered.wait(10)
-    _finish_on_virtual_clock(retention, monkeypatch)
-    _assert_half_the_budget_is_left(ledger)
+    _finish_on_virtual_clock(retention, ledger, monkeypatch)
     gate.gate.set()  # type: ignore[union-attr]
     report = ledger.finish()
     assert not report.stalled

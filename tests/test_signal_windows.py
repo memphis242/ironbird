@@ -83,6 +83,7 @@ def test_sigterm_ends_record_with_a_fifo_config(tmp_path: Path) -> None:
             wait_until(  # in the loop, the configuration read and the handlers installed
                 lambda: "recording: listening on" in err.read_text() or proc.poll() is not None,
                 timeout=60,
+                what="the recording to start listening",
             )
             assert proc.poll() is None, err.read_text()
             proc.send_signal(signal.SIGTERM)
@@ -458,12 +459,19 @@ def test_signal_during_a_fifo_config_read_prints_the_notice(tmp_path: Path) -> N
         stderr=subprocess.PIPE,
         text=True,
     )
-    wait_until(  # the handlers are installed and the read is waiting for a writer
-        lambda: proc.poll() is not None or _holds_open(proc.pid, fifo), timeout=60
-    )
-    assert proc.poll() is None, proc.communicate()
-    proc.send_signal(signal.SIGTERM)
-    out, err = proc.communicate(timeout=30)
+    try:
+        wait_until(  # the handlers are installed and the read is waiting for a writer
+            lambda: proc.poll() is not None or _holds_open(proc.pid, fifo),
+            timeout=60,
+            what="the command to open the configuration FIFO",
+        )
+        assert proc.poll() is None, proc.communicate()
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
     assert proc.returncode == 143, (out, err)
     assert err.count("interrupted (SIGTERM)") == 1, err
     assert "Traceback" not in err

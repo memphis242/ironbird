@@ -71,6 +71,7 @@ def test_a_waited_for_thread_leaves_the_named_share_of_the_budget(
     budget = WaitBudget(1.0)
     assert not budget.join(hung, keep=0.6)  # type: ignore[arg-type]
     assert budget.left == pytest.approx(0.6, abs=0.001)
+    assert clock.now == pytest.approx(0.4, abs=0.001), clock.now  # and no wait beside the budget
 
 
 def test_a_hung_rate_limit_does_not_starve_the_exit_into_a_false_stall_alarm(

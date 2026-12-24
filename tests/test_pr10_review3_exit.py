@@ -15,7 +15,7 @@ from ironbird import ledger as ledger_module
 from ironbird.cli import main as cli
 from ironbird.errors import Code
 from ironbird.ledger import ExitReport
-from ironbird.ledgergate import WaitBudget
+from ironbird.ledgergate import SLICE_S, WaitBudget
 from ironbird.notice import Level, Notice
 from test_pr10_ledger import Rig
 from virtualclock import virtual_clock
@@ -28,6 +28,7 @@ def test_a_wait_after_the_signal_gets_only_its_floor(monkeypatch: pytest.MonkeyP
     budget = WaitBudget(5.0, abort=lambda: True)
     never = SimpleNamespace(wait=clock.hang)
     assert not budget.wait(never)  # type: ignore[arg-type]  # the signal ends this wait
+    assert clock.now == pytest.approx(SLICE_S, abs=0.001)  # at the first slice
     started = clock.now
     assert not budget.wait(never)  # type: ignore[arg-type]
     assert clock.now - started < 0.001  # no floor asked: no wait
@@ -45,6 +46,15 @@ def test_a_floor_lets_a_job_that_ends_within_it_count_as_finished(
     job = SimpleNamespace(wait=lambda timeout: clock.hang(timeout) or clock.now >= 0.1)
     assert budget.wait(job, floor=0.25)  # type: ignore[arg-type]
     assert budget.aborted
+    assert clock.now == pytest.approx(0.1, abs=0.001), clock.now  # and ends with the job
+
+
+def test_the_floor_is_counted_from_the_abort(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = virtual_clock(monkeypatch)
+    budget = WaitBudget(5.0, abort=lambda: clock.now >= 0.2)  # the signal arrives 0.2 s in
+    never = SimpleNamespace(wait=clock.hang)
+    assert not budget.wait(never, floor=0.2)  # type: ignore[arg-type]
+    assert clock.now == pytest.approx(0.4, abs=0.001), clock.now
 
 
 def test_a_signal_during_the_final_write_still_lets_a_quick_disk_finish_it(

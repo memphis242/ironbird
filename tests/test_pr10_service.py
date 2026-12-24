@@ -216,26 +216,37 @@ def test_a_hung_disk_at_exit_bounds_the_process_and_a_signal_ends_the_wait_early
     assert len(lines) == 1 and "not responding" in lines[0], err
 
     # a budget the hang (the rule gives up after 30 s) does not reach: only the signal ends the
-    # wait early. The marker says the exit's sync is hung.
-    hung = tmp_path / "hung"
+    # wait early. The marker says the exit is armed: a signal from then on ends its waits.
+    armed = tmp_path / "armed"
     setup = (
         "import pathlib\n"
+        "from ironbird.ledger import Ledger\n"
         "fs = FaultFs()\n"
-        f"fs.block('fdatasync', when=lambda *_: pathlib.Path({str(hung)!r}).touch() is None)\n"
+        "fs.block('fdatasync')\n"
+        "begin_exit = Ledger.begin_exit\n"
+        "def marked(self, *args, **kwargs):\n"
+        "    begin_exit(self, *args, **kwargs)\n"
+        f"    pathlib.Path({str(armed)!r}).touch()\n"
+        "Ledger.begin_exit = marked\n"
         "options = {'fs': fs, 'join_timeout_s': 90.0}\n"
     )
     interrupted = start_ib(mock_config_path, setup, _isolated_state, *SEND)
     try:
         assert wire.wait(20)
-        wait_until(lambda: hung.exists() or interrupted.poll() is not None, timeout=30)
-        interrupted_at = time.monotonic()
+        wait_until(
+            lambda: armed.exists() or interrupted.poll() is not None,
+            timeout=30,
+            what="the command to reach its exit",
+        )
         interrupted.send_signal(signal.SIGTERM)
-        _out, err = interrupted.communicate(timeout=40)
+        try:
+            _out, err = interrupted.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            pytest.fail("the signal did not end the wait: the command still runs 20 s after it")
     finally:
         if interrupted.poll() is None:
             interrupted.kill()
     assert interrupted.returncode == 128 + signal.SIGTERM, err
-    assert time.monotonic() - interrupted_at < 20, "the signal did not end the wait"
     # the sync was still hung when the exit gave up on it, so the exit reported it
     assert any("IB-LED" in x for x in err.splitlines()), err
 

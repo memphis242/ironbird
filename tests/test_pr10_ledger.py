@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from ironbird import ledger as ledger_module
 from ironbird.config import LedgerConfig
 from ironbird.errors import Code
 from ironbird.ledger import Ledger
@@ -232,13 +233,22 @@ def test_a_gated_warning_never_runs_its_gate_on_the_calling_thread(tmp_path: Pat
     assert seen and set(seen) == {"gate-worker"}
 
 
-def test_a_gate_that_never_answers_does_not_hold_the_exit_past_the_budget(tmp_path: Path) -> None:
+def test_a_gate_that_never_answers_does_not_hold_the_exit_past_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     release = threading.Event()
     rig = Rig(tmp_path, warn_gate=lambda _code: release.wait(30))
     rig.ledger.begin_exit()
     rig.ledger.warn(Code.LED_RESERVE, "x", gated=True)
     start = time.monotonic()
-    rig.ledger.finish()
+    with monkeypatch.context() as patched:  # a wait for the gate costs virtual time
+        clock = virtual_clock(patched)
+        virtual = {**vars(time), "monotonic": clock.monotonic, "sleep": clock.hang}
+        patched.setattr(ledger_module, "time", SimpleNamespace(**virtual))
+        progress = SimpleNamespace(clear=lambda: None, set=lambda: None, wait=clock.hang)
+        patched.setattr(rig.ledger._gates, "progress", progress)
+        rig.ledger.finish()
+    assert clock.now == pytest.approx(0.1, abs=0.001), clock.now  # a tenth of the 1.0 s budget
     assert time.monotonic() - start < 10.0  # the gate itself takes 30 s
     assert [n.code for n in rig.shown] == [Code.LED_RESERVE]  # a rate limit never causes silence
     release.set()
