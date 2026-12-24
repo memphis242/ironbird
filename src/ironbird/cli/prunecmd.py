@@ -37,7 +37,13 @@ from ironbird.recording.session import default_recording_dir
 from ironbird.render import term
 from ironbird.retention import FUTURE, LIVE, DirScan, full_scan, recording_blocks
 from ironbird.sigmask import Interrupted, wait_readable
-from ironbird.units import format_size, parse_count, parse_duration, parse_size
+from ironbird.units import (
+    SIZE_LIMIT_TEXT,
+    format_size,
+    parse_count,
+    parse_duration,
+    parse_size,
+)
 
 MAX_SKIPS_SHOWN: Final = 5
 MAX_ANSWER_BYTES: Final = 4096  # an answer at the prompt is read up to its line end or this
@@ -81,7 +87,11 @@ def parse_flags(
     if until_under is not None:
         size = parse_size(until_under)
         if size is None:
-            raise bad("--until-under", until_under, "a size such as '512MiB' or '1GiB'")
+            raise bad(
+                "--until-under",
+                until_under,
+                f"a size such as '512MiB' or '1GiB', under {SIZE_LIMIT_TEXT}",
+            )
     if keep is not None:
         count = parse_count(keep)
         if count is None:

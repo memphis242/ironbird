@@ -1,8 +1,8 @@
 """Sizes and durations: the one grammar of the config file and of the prune flags.
 
-Sizes are ``^[1-9][0-9]{0,11}(B|KiB|MiB|GiB|TiB)$``; durations ``^[1-9][0-9]{0,5}(s|min|h|d)$``.
-No signs, no whitespace, no leading zeros, no other units. The parsers return ``None`` for text
-that does not match so each caller words its own coded error.
+Sizes are ``^[1-9][0-9]{0,11}(B|KiB|MiB|GiB|TiB)$`` and under ``SIZE_LIMIT`` bytes; durations
+``^[1-9][0-9]{0,5}(s|min|h|d)$``. No signs, no whitespace, no leading zeros, no other units. The
+parsers return ``None`` for text that does not match so each caller words its own coded error.
 """
 
 from __future__ import annotations
@@ -15,22 +15,34 @@ DURATION_RE: Final = re.compile(r"[1-9][0-9]{0,5}(s|min|h|d)")
 COUNT_RE: Final = re.compile(r"(0|[1-9][0-9]{0,3})")
 SIZE_UNITS: Final = {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
 DURATION_UNITS: Final = {"s": 1, "min": 60, "h": 3600, "d": 86400}
-SIZE_FORMS: Final = "a number of bytes or a string such as '64MiB' (B, KiB, MiB, GiB, TiB)"
-DURATION_FORMS: Final = "a string such as '90s', '10min', '24h' or '7d' (more than zero)"
 KIB: Final = 1 << 10
 MIB: Final = 1 << 20
 GIB: Final = 1 << 30
 TIB: Final = 1 << 40
+# Every size is below this, so it is exact as a float and as a JSON number read into a double.
+SIZE_LIMIT: Final = 1 << 53
+assert SIZE_LIMIT % TIB == 0
+SIZE_LIMIT_TEXT: Final = f"{SIZE_LIMIT // TIB}TiB"
+SIZE_FORMS: Final = "a number of bytes or a string such as '64MiB' (B, KiB, MiB, GiB, TiB)"
+DURATION_FORMS: Final = "a string such as '90s', '10min', '24h' or '7d' (more than zero)"
 
 
 def parse_size(text: str) -> int | None:
-    """Bytes in ``text`` (``"64MiB"``), or ``None`` when it is not in the size grammar."""
-    if not SIZE_RE.fullmatch(text):
+    """Bytes in ``text`` (``"64MiB"``), or ``None`` when it is not in the size grammar or is
+    ``SIZE_LIMIT`` bytes or more."""
+    match = SIZE_RE.fullmatch(text)
+    if match is None:
         return None
-    for unit in ("KiB", "MiB", "GiB", "TiB"):
-        if text.endswith(unit):
-            return int(text[: -len(unit)]) * SIZE_UNITS[unit]
-    return int(text[:-1])
+    unit: Final[str] = match.group(1)
+    size: Final = int(text[: -len(unit)]) * SIZE_UNITS[unit]
+    assert size >= 1, text
+    return size if size < SIZE_LIMIT else None
+
+
+def over_size_limit(text: str) -> bool:
+    """Whether ``text`` is in the size grammar and is ``SIZE_LIMIT`` bytes or more: a size too
+    large, as opposed to text that is not a size."""
+    return SIZE_RE.fullmatch(text) is not None and parse_size(text) is None
 
 
 def parse_duration(text: str) -> int | None:

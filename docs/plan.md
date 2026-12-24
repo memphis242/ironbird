@@ -4,8 +4,8 @@
 
 ironbird is a terminal tool (CLI + TUI) for integrated cFS vehicle testing, run over SSH
 on a server wired to flight hardware (UDP, serial; 1553 later), with no extra privileges.
-The repo currently holds only Claude Code config. We build in small stages, each one
-usable on its own. This plan fixes the architecture that all stages share and spells
+We build in small stages, each one usable
+on its own. This plan fixes the architecture that all stages share and spells
 out Stage 1 in detail; later stages are outlined only, and will each get their own
 plan when we reach them.
 
@@ -18,8 +18,9 @@ Stage 1 is CLI send + receive.
 
 - **Python 3.11** (no 3.12+ syntax/stdlib), `pyenv virtualenv` + `pip install -e .[dev]`,
   setuptools `pyproject.toml`, `src/` layout, package `ironbird`, console scripts
-  `ironbird` and `ib`. Dependencies kept few and stock (Typer, Textual, pyserial,
-  openpyxl later); `tomllib` from the stdlib. CLI via Typer; TUI via Textual (Stage 3). Core is `asyncio`.
+  `ironbird` and `ib`. Dependencies kept few and stock (Typer and pyserial;
+  Textual with the Stage 3 TUI, openpyxl later); `tomllib` from the stdlib. CLI via Typer;
+  TUI via Textual (Stage 3). Core is `asyncio`.
   Front-ends are thin: all behavior lives in the core, so CLI and TUI cannot drift.
 - **Layers** (`src/ironbird/`):
   - `errors.py` - `IronbirdError(code, summary, details, cause)`; stable codes like
@@ -206,7 +207,7 @@ like failing tests.
 
 ## Stage 0 - publish existing work
 
-Attach `memphis242/ironbird`, add it as `origin` of `/home/user/ironbird`, and push the
+Attach `memphis242/ironbird`, add it as `origin` of the local checkout, and push the
 three existing config commits (branch per CLAUDE.md; nothing merged to `main` without
 your go-ahead). Commit this plan as `docs/plan.md`.
 Add a short "untrusted input" rule to CLAUDE.md pointing at the practices below, so
@@ -1804,7 +1805,8 @@ Deliverables
   Config `[retention]`: `max_age` (`"7d"`), `max_total_bytes` (`"8GiB"`), `keep_recent`
   (10), `warn_interval` (`"24h"`), `scan_interval` (`"10min"`).
   - Sizes are TOML integers (bytes) or strings matching
-    `^[1-9][0-9]{0,11}(B|KiB|MiB|GiB|TiB)$`; durations are strings matching
+    `^[1-9][0-9]{0,11}(B|KiB|MiB|GiB|TiB)$` and under 2^53 bytes (`8192TiB`, so a size is
+    exact as a float and as a JSON number); durations are strings matching
     `^[1-9][0-9]{0,5}(s|min|h|d)$`; `keep_recent` is a TOML integer. Booleans (`true` is
     an `int` in Python, so it is rejected explicitly), floats, other units (`"64MB"`),
     leading zeros, signs and whitespace are `IB-CFG-003`, naming the key and its accepted
@@ -2334,7 +2336,8 @@ As built (where the build differs from, or settles, the text above)
   (`os.utime` of the active file) run on the writer thread, which holds the shutdown signals
   blocked. The close always syncs, even with `fsync = "never"`. A wall-clock step of 250 ms or more
   against the monotonic clock is a MARK. `Recorder.rate_bytes_per_s()` (bytes encoded over the last
-  minute) is the hook for 2d's `IB-RET-002` projection; nothing consumes it yet. A split keeps part
+  minute) feeds 2d's `IB-RET-002` projection (the CLI registers it with
+  `Retention.add_rate_source`). A split keeps part
   1 open and locked, and every part repeats META, BLOBs and definitions. A signal that lands inside
   the close (a cancellation of its caller) does not cut it short either, though it then waits at most
   `CLOSE_STALL_S` more even on a disk still making progress: the close finishes, is ledgered
@@ -2467,8 +2470,8 @@ As built (where the build differs from, or settles, the text above)
   (`debug info information warn warning error critical`, case-insensitive). An event whose type
   value maps to no severity is unranked: `>=` and `>` let it through (`ccdd.model.meets_floor`,
   the rule `--min-type` uses, so `event.type >= error` and `--min-type error` show the same
-  events), `!=` is true as `not ==` is, and every other operator is false; `htime` is reserved
-  and refused (`IB-FLT-002`) until 2i.
+  events), `!=` is true as `not ==` is, and every other operator is false; `htime` is the header
+  time (2i), refused (`IB-FLT-002`) when no header profile in use has a time field.
 - Field predicates (`MSG.f`, bare `f`): a message is a candidate when it has the field. `in` is an
   `or` of `==`: every item is converted for every field on its own and the items a field cannot
   take (a label its enum lacks, wrong kind, bytes of the wrong size) are dropped for that
@@ -2716,7 +2719,8 @@ Deliverables
   otherwise a directory with `<message>.csv` per message plus `malformed.csv` (seq, time,
   stream, MID, code, offset, reason, hex), so malformed evidence is exported too.
   Columns: `rx_time_utc` (ISO 8601, microseconds), `rx_time_ns`, `seq`, `node`, `link`,
-  `mid`, optional header fields (and `pkt_time_utc` once 2i adds epochs), then payload
+  `mid`, optional header fields (a `pkt_time_utc` column is not implemented, see Deferred
+  below), then payload
   fields in CCDD order. Enum fields export labels (`--raw-enums` for numbers); floats
   use shortest round-trip `repr`; arrays (2j) are one cell `[1 2 3]`.
 - `text` is the `listen` line format; `jsonl` is the `listen --format json` record.
@@ -2771,8 +2775,8 @@ As built (where the build differs from, or settles, the text above)
   no `--count`.
 - Tables. The first column group is `rx_time_utc` (the second's date and time are cached, the text
   equals `ledger.format_ts`), `rx_time_ns`, `seq`, `node`, `link`, `mid`; then `hdr.<name>` for every
-  field of the message kind's header profile in profile order (`--header-fields`; `pkt_time_utc`
-  comes with the epochs of 2i), then the payload fields in CCDD order. `seq` is the recording's frame
+  field of the message kind's header profile in profile order (`--header-fields`; `pkt_time_utc` is
+  not implemented, see Deferred below), then the payload fields in CCDD order. `seq` is the recording's frame
   number (it joins to `malformed.csv` and to `replay`'s `frame=`); the packet's own sequence counter
   is the header field `hdr.sequence` of the shipped profiles. A payload field named like a column
   already taken becomes `<MESSAGE>.<field>`. Cells: ints as numbers; enum fields their label, or the
@@ -2873,7 +2877,8 @@ As built (where the build differs from, or settles, the text above)
   about once per run (`IB-EXP-001` warning, the first three named) and never deleted; the count of
   rows (summary, `export.stop`, per table) excludes the row the output refused (a stdout reader that
   went away).
-- Deferred: the decode worker pool (nothing near 60 s for an hour of recording); `pkt_time_utc` (2i);
+- Deferred: the `pkt_time_utc` column (the header time in UTC, `Header.time_ns` with the epochs of
+  2i) is not implemented: no export writes it, and `--header-fields` gives the raw `hdr.*` fields only;
   xlsx (Stage 6, where the 32767-character cell limit and the sheet row limit matter); an `exp-*`
   entry per future export bug.
 
@@ -2896,7 +2901,8 @@ Deliverables (each a profile key, validated with `IB-HDR-002` and file context)
   (`ib send ... --header field=N`); precedence send > message > profile default; names
   must be input fields of that profile and values must fit.
 - Configurable time epoch: `[time] epoch = "1980-01-06T00:00:00Z"`, `leap_seconds = N`;
-  `Header.time_ns` (UTC) on decode for filters (`htime`) and exports (`pkt_time_utc`).
+  `Header.time_ns` (UTC) on decode for filters (`htime`); the export column `pkt_time_utc` is not
+  implemented (see the export deferrals of 2h).
 - `HeaderProfile.length_window` and `frame_length(prefix) -> int | None` (None: need more
   bytes) for stream framing in 2k.
 - Codec rejects `mid_bits > 32` (S1).
@@ -2991,8 +2997,8 @@ As built (where the build differs from, or settles, the text above)
   has no `[time]` (Unix seconds): `examples/mock.toml` uses it, because `ib respond` (the mock vehicle)
   stamps its replies with the Unix clock, and a `[time]` table there would change bytes the 2i
   acceptance rules out. `ccsds_v1_cfs_tlm_cfe_time.toml` carries the cFE epoch: `examples/ironbird.toml`
-  (ground plus a real cFS, the config the `cfs` acceptance suite uses) names it, so `htime` and 2h's
-  `pkt_time_utc` are the right UTC instant for real telemetry without any user edit. A system that
+  (ground plus a real cFS, the config the `cfs` acceptance suite uses) names it, so `htime` is the right UTC
+  instant for real telemetry without any user edit. A system that
   mixes a mock and a real vehicle in one file gives each node its own profile. Also new:
   `cfe_msgid_v2_{cmd,tlm}.toml` (layout from `ccsds_hdr.h` and `cfe_msg_msgid_v2.c`: `mid_fields =
   ["subsystem_lo", "packet_type", "apid_lo"]`) and `ccsds_pec_tlm.toml` (PEC trailer, span
@@ -3061,9 +3067,9 @@ As built (where the build differs from, or settles, the text above)
   trailer check a frame in at most 2.5x the plain header's time.
 - Deferred: a second checksum per profile and trailer inputs; other algorithms (CRC-32, additive sums);
   header values in `ib respond` rules (a reply takes its message's CCDD values); the filter's reference
-  evaluators know no `htime`; `listen` and replay output do not show the header time (2h's
-  `pkt_time_utc` reads `Header.time_ns`; a 64-bit counter plus an epoch can pass year 9999, so the
-  export must clamp its formatting); a profile whose length field is not in the first
+  evaluators know no `htime`; `listen`, replay and export output do not show the header time (2h's
+  `pkt_time_utc` column is not implemented; a 64-bit counter plus an epoch can pass year 9999, so
+  formatting `Header.time_ns` there has to clamp); a profile whose length field is not in the first
   `length_window` bytes of a stream is 2k's concern when it validates links.
 
 ### 2j - Variable-length payloads
@@ -4340,12 +4346,7 @@ row, used by the single process and by every worker), `[export]` in `config.py`,
   single process included); a faster scan would help a crash-extended file. (11) A directory export (several CSV tables, one shared
   write buffer) whose write fails in a range that holds no damage or gaps fails at the end of a
   table's block, not at the row where one process would; the damage noted may then differ by what lies
-  between. A range with damage or gaps is exact. (12) Signals while a pool message is mid-transfer
-  (third review): `connection.wait` returns on the first bytes, then `recv_bytes` (or a `send_bytes`
-  of a job larger than the socket buffer to a worker still starting) blocks for the whole message
-  with no checkpoint. A worker stopped mid-send (`kill -STOP`, a debugger) therefore holds the parent
-  past SIGINT and SIGTERM until it resumes. Ctrl-Z of the whole process group is unaffected. Fix: own
-  message framing read and written in polled slices with a checkpoint between.
+  between. A range with damage or gaps is exact.
 
 ### Error codes added in Stage 2
 
@@ -4676,27 +4677,75 @@ listed as deferred.
 
 ### CI notes (EL8 jobs) and deferrals
 
+What runs when (the comment at the top of `.github/workflows/ci.yml` gives the reasons;
+`tests/test_ci_schedules.py` evaluates every job's `if:` against this table):
+
+| Event | Jobs |
+|---|---|
+| push to a branch other than `main` | none |
+| draft PR | `checks`, `package` |
+| PR ready for review, push to `main` | full set: `checks`, `coverage`, `package`, `cfs`, `el8-checks`, `el8-cfs` |
+| manual (`gh workflow run ci --ref BRANCH`) | full set, `audit`, `el8-audit`; with `-f fuzz=true` also `fuzz` |
+| nightly cron | full set, `fuzz`, `report` |
+| weekly cron | `audit`, `el8-audit`, `report` |
+
+- **`gate`** needs the whole full set and fails unless every job in it succeeded. A skipped job counts
+  as a failure, except on a draft, where the gate accepts the jobs a draft skips. It is the one check
+  for branch protection to require: its name does not change with the jobs or the matrices. A draft or
+  manual run reports it under another name, so neither can satisfy the requirement.
+- **`report`** (`tools/ci/report-schedule.sh`) keeps one issue per schedule, labelled `scheduled-ci`
+  and assigned to the repository owner (an owner who cannot be assigned, such as an organisation, gets
+  a warning in the run): the first failure opens (or reopens) it, later ones rewrite its text without
+  notifying, the next pass closes it. A pass needs at least one job that succeeded, and a re-run of a
+  run older than the last one recorded in the issue changes nothing. It runs after failed, timed-out
+  and cancelled jobs, so a scheduled run cancelled by hand is reported too. It cannot see a schedule
+  that never ran: GitHub disables the crons of a public repository after 60 days without activity (it
+  emails first).
+- A new push to a PR cancels that PR's running pipeline; no other run is ever cancelled.
+- **No path filters**, on purpose: `README.md` is package metadata and `examples/` is test input, so a
+  "docs only" rule could let a real change past the gate, and a filtered-out workflow never reports
+  its required check. The full set takes about 13 minutes with warm caches.
+- **Actions are pinned to commit SHAs** with a version comment; Dependabot (`.github/dependabot.yml`)
+  moves the pins in one grouped PR a month.
+
 The EL8 container jobs (`.github/workflows/ci.yml`, `tools/ci/`) are guarded by
 `tests/test_ci_el8.py` (parsed-workflow privilege checks with mutation cases, SIGPIPE static
 check over scripts and workflow `run` blocks). Deferred, not done:
 
-- **SHA-pin third-party actions and move to the v5 actions** (checkout, setup-python, cache,
-  upload-artifact are on floating major tags v4/v5). Needs a pinned-SHA table and an update
-  routine (Dependabot for `github-actions`).
-- **Push + pull_request duplicate cFS builds.** Both events run `cfs`/`el8-cfs` for a PR
-  branch, and the cache is per-ref, so the cFS build runs twice. Fix with `on.push.branches:
-  [main]` plus `pull_request`, or a shared cache scoped to the base ref.
 - **The root-only test never runs in CI.** The EL8 jobs are unprivileged on purpose and the
   Ubuntu jobs do not run the cFS root path (`run.sh` started as root dropping to
   `CFS_RUN_UID`, `clean.sh` as root). Needs a dedicated root job or a `sudo`-capable step.
 - **Image digest.** The workflow cannot read the container's own digest from inside it; the
-  digest is only in the runner's "Initialize containers" log. Pinning `image:` by digest
-  (with an update routine) would make runs reproducible.
+  digest is only in the runner's "Initialize containers" log. Pinning `image:` by digest would not
+  make runs reproducible on its own (`el8-setup.sh` installs the current packages from the live dnf
+  repositories), and the pin would need an update routine of its own.
 - **EL8 kernel behaviour** (rmem_max, `/proc/net/udp`, SO_RXQ_OVFL, SELinux, PAM limits) needs
   a real EL8 host or VM runner; containers cannot cover it (README "Supported platforms").
 - **`--ulimit nofile=1024:524288` is unverified in Actions**: the full non-cFS suite passes
   under a 1024 soft limit locally, but no container runtime was available to run the EL8 jobs
   or the real-cFS tests with it.
+- **No security alerts for the pinned actions.** Dependabot alerts only for actions referenced by a
+  semantic version, so a vulnerable SHA-pinned action is fixed only by the monthly grouped PR, once
+  the fixed release is past its 14-day cooldown.
+- **`actionlint-py` depends on things `constraints-dev.txt` does not pin.** It installs from an sdist,
+  whose build dependencies the constraints do not cover, and which downloads the actionlint binary from
+  GitHub releases (version-pinned and checksum-verified). An outage there fails `checks`, and with it
+  `gate`.
+- **Retargeting a PR to another base does not re-run CI.** `edited` is deliberately not in `types`,
+  since it also fires on title and description edits, so branch protection should also require
+  branches to be up to date.
+- **`main` has no branch protection yet.** `gate` enforces nothing until it is made a required check,
+  and a merge queue would need a `merge_group` trigger.
+- **A re-run can report a stale failure.** Re-running an older failed scheduled run opens or reopens a
+  "latest run failed" issue when the newer pass recorded nothing (no issue was open), or when the only
+  issue is an older closed one with a lower recorded run. The script's own "re-run the 'report' job"
+  advice can lead there (run 42 cannot open the issue, 43 passes, someone re-runs 42). The next pass of
+  that schedule closes it: a day later for the nightly, up to a week for the audit.
+- **Not pinned by the tests:** `if:` conditions on individual test steps (such as a `pytest -n auto`
+  step limited to events other than a PR), and how often the crons fire. A change to either passes the
+  tests, so only review of the workflow diff catches it.
+- **A scheduled run cancelled by hand is reported as a failure.** It opens an issue titled "Scheduled
+  CI is failing" whose job list says `cancelled`; the next pass of that schedule closes it.
 
 ### Decisions
 
@@ -5022,15 +5071,16 @@ CI gates beyond ruff, pyright and the tests (`.github/workflows/ci.yml`):
 - **dependency audit** (weekly cron, `audit` and `el8-audit` jobs, `tools/ci/audit-deps.sh`): pip-audit on
   the pinned dev set and on the runtime set floating inside the `pyproject.toml` ranges. Accepted
   advisories live in `tools/ci/audit-ignore.txt`, each with a reason.
-- The nightly cron runs the ordinary jobs plus `fuzz`; the weekly cron runs only the audit jobs
-  (`tests/test_ci_schedules.py` keeps the cron strings and the job conditions in step).
+- **actionlint** (`checks` job, the `workflow` extra): expressions and job references of the workflow,
+  and shellcheck (the step fails without it) over the `run` blocks whose shell is bash or sh. It does
+  not check the inputs or outputs of the SHA-pinned actions (it knows an action by its exact
+  `owner/repo@ref`), nor the steps under the EL8 jobs' `setpriv` shell;
+  `tests/test_ci_schedules.py` pins action inputs and step outputs.
+- Which event runs which job, the `gate` check and the report on failed scheduled runs: "CI notes (EL8
+  jobs) and deferrals" above.
 
 Deferred (decisions open):
 
-- pytest is held below 9 and so carries PYSEC-2026-1845 (fixed in 9.0.3; accepted in
-  `tools/ci/audit-ignore.txt`). Verify pytest-benchmark and xdist on pytest 9, bump, drop the entry.
-- mypy does not yet cover `tests/` (pyright strict does): about 85 findings, mostly monkeypatching of
-  module attributes and re-exported names, to be cleaned up in a dedicated pass.
 - Authenticating the export pool's frames (an HMAC under a per-pool random key) is not done: the
   pipe is a private socketpair between the parent and its own children, so only a process of the
   same user could write to it, and such a process can already do anything the user can (ptrace,
@@ -5038,7 +5088,7 @@ Deferred (decisions open):
   with less privilege than the parent (a sandbox), where a key would keep an escaped decoder from
   forging another worker's replies.
 - The audit jobs do not run (even non-gating) on PRs that touch `tools/ci/audit-*`; a manual
-  `workflow_dispatch` run covers them instead, and one must be triggered on this branch before merge.
+  `workflow_dispatch` run covers them instead, and one must be triggered on such a branch before merge.
 
 ### Error-message pass (`quality/error-messages`)
 

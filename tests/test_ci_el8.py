@@ -22,7 +22,8 @@ SETUP = REPO / "tools" / "ci" / "el8-setup.sh"
 CACHE_KEY = REPO / "tools" / "ci" / "cache-key.sh"
 CHECK_PACKAGE = REPO / "tools" / "ci" / "check-package.sh"
 AUDIT_DEPS = REPO / "tools" / "ci" / "audit-deps.sh"
-CI_SCRIPTS = [SETUP, CACHE_KEY, CHECK_PACKAGE, AUDIT_DEPS]
+REPORT_SCHEDULE = REPO / "tools" / "ci" / "report-schedule.sh"
+CI_SCRIPTS = [SETUP, CACHE_KEY, CHECK_PACKAGE, AUDIT_DEPS, REPORT_SCHEDULE]
 CFS_SCRIPTS = sorted((REPO / "tools" / "cfs").glob("*.sh"))
 WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
 

@@ -26,3 +26,5 @@ nodejs-wheel-binaries==24.19.0
 # Test dependency: tests/test_ci_el8.py parses the workflow.
 pyyaml==6.0.3
 types-pyyaml==6.0.12.20261030
+# The workflow extra (CI's `checks` job): the actionlint binary, checksum-verified at install.
+actionlint-py==1.7.12.25
