@@ -669,9 +669,9 @@ jobs:
 
   # A scheduled run belongs to no PR, so a red one is easy to miss. One issue per schedule, assigned to
   # the repository owner: opened by the first failure, rewritten (without a notification) by the
-  # following ones, closed by the next pass. Re-running an older run changes nothing. It runs even when
-  # a job failed, timed out or was cancelled (`always()`), so a scheduled run cancelled by hand opens
-  # the issue too.
+  # following ones, closed by the next pass. A re-run of a run older than the one the issue records
+  # changes nothing. It runs even when a job failed, timed out or was cancelled (`always()`), so a
+  # scheduled run cancelled by hand opens the issue too.
   report:
     name: report the scheduled run
     if: always() && github.event_name == 'schedule'

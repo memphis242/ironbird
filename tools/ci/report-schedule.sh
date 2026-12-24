@@ -7,10 +7,12 @@
 #   run failed, issue open      rewrite its text to the latest run, which notifies nobody
 #   run passed, issue open      close every open one with a link to the passing run
 #   run passed, no open issue   nothing
-#   older than a run recorded   nothing, whatever it found
+#   re-run of an older run      nothing, whatever it found
 #
 # A run passes only if no job failed and at least one succeeded. The issue body records the last run
-# acted on (`<!-- run:ID -->`), so re-running the jobs of an older run cannot overrule a newer one.
+# acted on (`<!-- run:ID -->`), and a re-run (attempt 2 or later) of an older run than that changes
+# nothing. A newer run that recorded nothing (it passed with no issue open) is not seen. A first
+# attempt always acts, so a wrong number in an issue body cannot silence the schedule.
 #
 # So a failure that repeats every night is one notification, not one per night. Issues are found by
 # label and exact title: only someone with triage rights can set a label, so an issue filed by a
@@ -28,10 +30,12 @@ die() { echo "report-schedule.sh: error: $*" >&2; exit 1; }
 readonly SCHEDULE="$1"
 readonly LABEL="scheduled-ci"
 readonly TITLE="Scheduled CI is failing: $SCHEDULE"
-for name in GH_REPO NEEDS GITHUB_RUN_ID GITHUB_SERVER_URL GITHUB_SHA; do
+for name in GH_REPO NEEDS GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_SERVER_URL GITHUB_SHA; do
     [[ -n "${!name:-}" ]] || die "$name is not set (this script runs in the CI 'report' job)"
 done
 [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]] || die "GITHUB_RUN_ID is not a run number: $GITHUB_RUN_ID"
+[[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] \
+    || die "GITHUB_RUN_ATTEMPT is not an attempt number: $GITHUB_RUN_ATTEMPT"
 readonly RUN_URL="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
 readonly MARKER="<!-- run:$GITHUB_RUN_ID -->"
 readonly RETRY="re-run the 'report' job of $RUN_URL"
@@ -53,13 +57,15 @@ listing="$(gh issue list --label "$LABEL" --state all --limit 100 --json number,
 # This schedule's issues, newest first.
 mine="$(jq -c --arg title "$TITLE" '[.[] | select(.title == $title)] | sort_by(.number) | reverse' \
     <<<"$listing")" || die "cannot parse the issue list; $RETRY"
-# The newest run any of them records, or 0.
-recorded="$(jq -r '[.[].body // "" | scan("<!-- run:([0-9]+) -->") | .[] | tonumber] | max // 0' \
-    <<<"$mine")" || die "cannot read the run recorded in the issues; $RETRY"
-if (( GITHUB_RUN_ID < recorded )); then
-    echo "report-schedule.sh: OK - run $GITHUB_RUN_ID is older than run $recorded, already reported" \
-        "for the $SCHEDULE schedule; nothing changed"
-    exit 0
+if (( GITHUB_RUN_ATTEMPT > 1 )); then
+    # The newest run any of them records, or 0.
+    recorded="$(jq -r '[.[].body // "" | scan("<!-- run:([0-9]+) -->") | .[] | tonumber] | max // 0' \
+        <<<"$mine")" || die "cannot read the run recorded in the issues; $RETRY"
+    if (( GITHUB_RUN_ID < recorded )); then
+        echo "report-schedule.sh: OK - run $GITHUB_RUN_ID is older than run $recorded, already reported" \
+            "for the $SCHEDULE schedule; nothing changed"
+        exit 0
+    fi
 fi
 
 if [[ -z "$failed_needs" ]]; then
