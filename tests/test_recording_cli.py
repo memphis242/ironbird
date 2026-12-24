@@ -211,7 +211,7 @@ def test_sigterm_closes_the_recording_with_a_trailer_and_a_signal_mark(
     try:
         rec.wait_for("listening")
         send_datagrams(telemetry, [hk(mock_codec)] * 10, pause=0.005)
-        time.sleep(0.2)
+        wait_until(lambda: frames_so_far(out) >= 10, timeout=60)
         rec.popen.send_signal(signal.SIGTERM)
         assert rec.finish() == 128 + signal.SIGTERM
     finally:
