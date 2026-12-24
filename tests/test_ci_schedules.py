@@ -161,13 +161,19 @@ def _render(template: object, context: dict[str, object]) -> str:
 def _jobs_run(
     *, event: str, schedule: str = "", draft: bool = False, fuzz: bool = False
 ) -> set[str]:
-    """The jobs an event starts, given that its trigger fires."""
+    """The jobs an event starts, given that its trigger fires. A job whose ``needs`` did not all
+    start is skipped, unless its ``if`` overrides that with a status function."""
     context = _context(event=event, schedule=schedule, draft=draft, fuzz=fuzz)
-    return {
-        name
-        for name, job in _workflow()["jobs"].items()
-        if _evaluate(str(job.get("if", "true")), context)
-    }
+    jobs = _workflow()["jobs"]
+
+    def starts(name: str) -> bool:
+        condition = str(jobs[name].get("if", "true"))
+        needs = jobs[name].get("needs", [])
+        needs = [needs] if isinstance(needs, str) else needs
+        overrides = "always()" in condition or "!cancelled()" in condition
+        return bool(_evaluate(condition, context)) and (overrides or all(map(starts, needs)))
+
+    return set(filter(starts, jobs))
 
 
 @pytest.mark.parametrize(
@@ -272,12 +278,12 @@ def test_the_gate_waits_for_the_full_set_and_cannot_be_skipped_by_a_failure() ->
     assert "if" not in _script(GATE)
 
 
-def test_no_job_or_step_behind_the_gate_may_fail_quietly() -> None:
-    jobs = _workflow()["jobs"]
-    for name in sorted(_full_set() | {GATE}):
+def test_no_job_or_step_may_fail_quietly() -> None:
+    """A swallowed failure would pass the gate, or be reported to the schedule's issue as a pass."""
+    for name, job in _workflow()["jobs"].items():
         # el8 matrix legs included: a best-effort image skips its steps, it does not ignore them
-        assert "continue-on-error" not in jobs[name], name
-        assert not [s for s in jobs[name]["steps"] if "continue-on-error" in s], name
+        assert "continue-on-error" not in job, name
+        assert not [s for s in job["steps"] if "continue-on-error" in s], name
 
 
 def test_only_the_full_set_on_a_pr_or_main_reports_as_gate() -> None:
@@ -343,6 +349,45 @@ def test_the_report_covers_every_job_and_alone_may_write_issues() -> None:
     assert jobs[REPORT]["permissions"] == {"contents": "read", "actions": "read", "issues": "write"}
 
 
+def test_nothing_can_skip_the_report_step() -> None:
+    steps = _workflow()["jobs"][REPORT]["steps"]
+    at = steps.index(_script(REPORT))
+    checkout = [s for s in steps[:at] if s.get("uses", "").startswith("actions/checkout@")]
+    assert len(checkout) == 1  # the script comes from the tree
+    assert "if" not in checkout[0]
+    assert "if" not in steps[at]
+
+
+@pytest.mark.parametrize(
+    ("tools", "passes"),
+    [
+        ({"shellcheck": 0, "actionlint": 0}, True),
+        ({"shellcheck": 0, "actionlint": 1}, False),
+        ({"actionlint": 0}, False),  # actionlint would pass, having checked no run block
+    ],
+)
+def test_the_workflow_lint_step_fails_loudly(
+    tmp_path: Path, tools: dict[str, int], passes: bool
+) -> None:
+    steps = _workflow()["jobs"]["checks"]["steps"]
+    lint = [s for s in steps if re.search(r"^\s*actionlint\b", s.get("run", ""), re.M)]
+    assert len(lint) == 1 and "if" not in lint[0]
+    for tool, status in tools.items():
+        (tmp_path / tool).write_text(f"#!/bin/sh\nexit {status}\n")
+        (tmp_path / tool).chmod(0o755)
+    bash = shutil.which("bash")
+    assert bash is not None
+    done = subprocess.run(
+        [bash, "-e", "-c", lint[0]["run"]],
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert (done.returncode == 0) == passes, done.stdout + done.stderr
+
+
 def test_the_report_step_hands_the_script_the_schedule_that_ran() -> None:
     step = _script(REPORT)
     assert step["run"] == 'tools/ci/report-schedule.sh "$SCHEDULE"'
@@ -358,12 +403,13 @@ def test_the_report_step_hands_the_script_the_schedule_that_ran() -> None:
         assert _render(schedule, context) == name
 
 
-# Logs the whole argv of every call. Answers `issue list` from ISSUES, `api` from FAKE_JOBS (empty:
-# the call fails) and `issue create` with a URL; a call whose argv starts with FAIL fails.
+# Logs the whole argv of every call. Answers `issue list` from ISSUES, `api` by running its --jq
+# filter over the FAKE_JOBS payload (empty: the call fails) and `issue create` with a URL; a call
+# whose argv starts with FAIL fails.
 _FAKE_GH = (
     f"#!{sys.executable}\n"
     + """
-import json, os, sys
+import json, os, subprocess, sys
 
 args = sys.argv[1:]
 with open(os.environ["CALLS"], "a") as log:
@@ -375,7 +421,8 @@ if args[:2] == ["issue", "list"]:
 elif args[0] == "api":
     if not os.environ["FAKE_JOBS"]:
         sys.exit(1)
-    print(os.environ["FAKE_JOBS"])
+    jq = ["jq", "-r", args[args.index("--jq") + 1]]
+    sys.exit(subprocess.run(jq, input=os.environ["FAKE_JOBS"], text=True).returncode)
 elif args[:2] == ["issue", "create"]:
     print("https://github.invalid/owner/repo/issues/9")
 """
@@ -386,15 +433,35 @@ _TITLE = "Scheduled CI is failing: nightly"
 _NEW_URL = "https://github.invalid/owner/repo/issues/9"
 
 
+def _job(name: str, conclusion: str | None) -> dict[str, object]:
+    return {"name": name, "conclusion": conclusion, "html_url": f"https://github.invalid/{name}"}
+
+
+# What the jobs API answers: one entry per matrix leg.
+_JOBS = json.dumps(
+    {
+        "jobs": [
+            _job("fuzz grammar", "failure"),
+            _job("lint", "success"),
+            _job("audit", "skipped"),
+            _job("report", None),
+            _job("fuzz decode", "timed_out"),
+        ]
+    }
+)
+
+
 def _report(
     tmp_path: Path,
     *,
     needs: str,
     issues: list[dict[str, object]] | None = None,
-    jobs: str = "- fuzz grammar: failure",
+    jobs: str = _JOBS,
     fail: str = "",
+    run: str = "42",
+    attempt: str = "1",
 ) -> tuple[subprocess.CompletedProcess[str], list[list[str]], list[str]]:
-    """Run report-schedule.sh as run 42 of the nightly. Returns the finished process, the argv of
+    """Run report-schedule.sh as a run of the nightly. Returns the finished process, the argv of
     every `gh` call (issue bodies and the jq filter replaced by a placeholder), and the bodies."""
     gh = tmp_path / "gh"
     gh.write_text(_FAKE_GH)
@@ -410,7 +477,8 @@ def _report(
             "FAIL": fail,
             "NEEDS": needs,
             "GH_REPO": "owner/repo",
-            "GITHUB_RUN_ID": "42",
+            "GITHUB_RUN_ID": run,
+            "GITHUB_RUN_ATTEMPT": attempt,
             "GITHUB_SERVER_URL": "https://github.invalid",
             "GITHUB_SHA": "c0ffee",
         },
@@ -497,7 +565,7 @@ _PASSED = _needs_json(checks="success", fuzz="success", audit="skipped")
 def test_the_report_keeps_one_issue_per_schedule(
     tmp_path: Path, needs: str, issues: list[dict[str, object]], writes: list[list[str]]
 ) -> None:
-    done, calls, bodies = _report(tmp_path, needs=needs, issues=issues)
+    done, calls, bodies = _report(tmp_path, needs=needs, issues=issues, attempt="2")
     assert done.returncode == 0, done.stdout + done.stderr
     api = [_API] if needs == _FAILED and writes else []
     assert calls == [_LIST, *api, *writes]
@@ -508,15 +576,65 @@ def test_the_report_keeps_one_issue_per_schedule(
 
 @needs_jq
 @pytest.mark.parametrize(
-    ("jobs", "named"), [("- fuzz grammar: failure", "fuzz grammar"), ("", "fuzz: failure")]
+    ("jobs", "listed"),
+    [
+        (
+            _JOBS,
+            [
+                "- [fuzz grammar](https://github.invalid/fuzz grammar): failure",
+                "- [fuzz decode](https://github.invalid/fuzz decode): timed_out",
+            ],
+        ),
+        ("", ["- fuzz: failure"]),  # the jobs API fails: the job results alone
+    ],
 )
 def test_the_report_names_the_failed_jobs_even_without_the_jobs_api(
-    tmp_path: Path, jobs: str, named: str
+    tmp_path: Path, jobs: str, listed: list[str]
 ) -> None:
     done, _, bodies = _report(tmp_path, needs=_FAILED, jobs=jobs)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert named in bodies[0]
+    assert [line for line in bodies[0].splitlines() if line.startswith("- ")] == listed
     assert _RUN_URL in bodies[0]
+
+
+@needs_jq
+@pytest.mark.parametrize(
+    ("run", "issues", "acts"),
+    [
+        ("10", [_issue(5, "OPEN", run=9)], True),
+        ("9", [_issue(5, "OPEN", run=10)], False),
+        ("9", [_issue(5, "OPEN", run=10), _issue(3, "CLOSED", run=9)], False),
+    ],
+)
+def test_run_numbers_are_compared_as_numbers(
+    tmp_path: Path, run: str, issues: list[dict[str, object]], acts: bool
+) -> None:
+    done, calls, _ = _report(tmp_path, needs=_PASSED, issues=issues, run=run, attempt="2")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (len(calls) > 1) == acts, calls
+
+
+@needs_jq
+@pytest.mark.parametrize(
+    ("state", "writes"), [("OPEN", [_edit(5)]), ("CLOSED", [_edit(5), _reopen(5)])]
+)
+def test_a_first_attempt_acts_whatever_an_issue_records(
+    tmp_path: Path, state: str, writes: list[list[str]]
+) -> None:
+    issues = [_issue(5, state, run=99999999999999999)]
+    done, calls, bodies = _report(tmp_path, needs=_FAILED, issues=issues)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert calls == [_LIST, _API, *writes]
+    assert bodies[0].startswith("<!-- run:42 -->\n")  # the wrong number is gone
+
+
+@needs_jq
+@pytest.mark.parametrize("attempt", ["", "0", "two"])
+def test_the_report_refuses_to_guess_the_attempt(tmp_path: Path, attempt: str) -> None:
+    done, calls, _ = _report(tmp_path, needs=_FAILED, attempt=attempt)
+    assert done.returncode != 0, done.stdout
+    assert "GITHUB_RUN_ATTEMPT" in done.stderr
+    assert calls == []
 
 
 @needs_jq
