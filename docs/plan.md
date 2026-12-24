@@ -1804,7 +1804,8 @@ Deliverables
   Config `[retention]`: `max_age` (`"7d"`), `max_total_bytes` (`"8GiB"`), `keep_recent`
   (10), `warn_interval` (`"24h"`), `scan_interval` (`"10min"`).
   - Sizes are TOML integers (bytes) or strings matching
-    `^[1-9][0-9]{0,11}(B|KiB|MiB|GiB|TiB)$`; durations are strings matching
+    `^[1-9][0-9]{0,11}(B|KiB|MiB|GiB|TiB)$` and under 2^53 bytes (`8192TiB`, so a size is
+    exact as a float and as a JSON number); durations are strings matching
     `^[1-9][0-9]{0,5}(s|min|h|d)$`; `keep_recent` is a TOML integer. Booleans (`true` is
     an `int` in Python, so it is rejected explicitly), floats, other units (`"64MB"`),
     leading zeros, signs and whitespace are `IB-CFG-003`, naming the key and its accepted

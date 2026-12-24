@@ -797,7 +797,8 @@ def test_parse_split() -> None:
     assert parse_split("90s") == (None, 90.0)
     assert parse_split("1h") == (None, 3600.0)
     assert parse_split("1.5m") == (None, 90.0)
-    for bad in ("", "10", "1x", "-1h", "0s", "5s", "100B", "1e3s", "nanGiB", "MiB"):
+    assert parse_split("8191TiB") == (8191 << 40, None)
+    for bad in ("", "10", "1x", "-1h", "0s", "5s", "100B", "1e3s", "nanGiB", "MiB", "8192TiB"):
         with pytest.raises(IronbirdError) as caught:
             parse_split(bad)
         assert caught.value.code is Code.CLI_USAGE

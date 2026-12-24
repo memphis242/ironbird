@@ -28,10 +28,12 @@ from ironbird.units import (
     KIB,
     MIB,
     SIZE_FORMS,
+    SIZE_LIMIT,
     TIB,
     ambiguous_duration,
     compact_duration,
     format_size,
+    over_size_limit,
     parse_duration,
     parse_size,
     suggest_duration,
@@ -613,11 +615,13 @@ def _config_size(
     size = (
         value if isinstance(value, int) else parse_size(value) if isinstance(value, str) else None
     )
-    if size is None:
+    too_large: Final = isinstance(value, str) and over_size_limit(value)
+    if size is None and not too_large:
         better = suggest_size(value) if isinstance(value, str) else None
         advice = f"write {better!r}" if better else f"use {forms}"
         raise ctx.reject(f"{path}.{key}", value, f"is not a size; {advice}")
-    if not low <= size <= high:
+    assert high < SIZE_LIMIT, (path, key)
+    if size is None or not low <= size <= high:
         raise ctx.fail(
             f"{path}.{key}", f"{_got(value)} is outside {format_size(low)}..{format_size(high)}"
         )
