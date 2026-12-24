@@ -4,8 +4,8 @@
 
 ironbird is a terminal tool (CLI + TUI) for integrated cFS vehicle testing, run over SSH
 on a server wired to flight hardware (UDP, serial; 1553 later), with no extra privileges.
-The repo currently holds only Claude Code config. We build in small stages, each one
-usable on its own. This plan fixes the architecture that all stages share and spells
+We build in small stages, each one usable
+on its own. This plan fixes the architecture that all stages share and spells
 out Stage 1 in detail; later stages are outlined only, and will each get their own
 plan when we reach them.
 
@@ -18,8 +18,9 @@ Stage 1 is CLI send + receive.
 
 - **Python 3.11** (no 3.12+ syntax/stdlib), `pyenv virtualenv` + `pip install -e .[dev]`,
   setuptools `pyproject.toml`, `src/` layout, package `ironbird`, console scripts
-  `ironbird` and `ib`. Dependencies kept few and stock (Typer, Textual, pyserial,
-  openpyxl later); `tomllib` from the stdlib. CLI via Typer; TUI via Textual (Stage 3). Core is `asyncio`.
+  `ironbird` and `ib`. Dependencies kept few and stock (Typer and pyserial;
+  Textual with the Stage 3 TUI, openpyxl later); `tomllib` from the stdlib. CLI via Typer;
+  TUI via Textual (Stage 3). Core is `asyncio`.
   Front-ends are thin: all behavior lives in the core, so CLI and TUI cannot drift.
 - **Layers** (`src/ironbird/`):
   - `errors.py` - `IronbirdError(code, summary, details, cause)`; stable codes like
@@ -206,7 +207,7 @@ like failing tests.
 
 ## Stage 0 - publish existing work
 
-Attach `memphis242/ironbird`, add it as `origin` of `/home/user/ironbird`, and push the
+Attach `memphis242/ironbird`, add it as `origin` of the local checkout, and push the
 three existing config commits (branch per CLAUDE.md; nothing merged to `main` without
 your go-ahead). Commit this plan as `docs/plan.md`.
 Add a short "untrusted input" rule to CLAUDE.md pointing at the practices below, so
@@ -2335,7 +2336,8 @@ As built (where the build differs from, or settles, the text above)
   (`os.utime` of the active file) run on the writer thread, which holds the shutdown signals
   blocked. The close always syncs, even with `fsync = "never"`. A wall-clock step of 250 ms or more
   against the monotonic clock is a MARK. `Recorder.rate_bytes_per_s()` (bytes encoded over the last
-  minute) is the hook for 2d's `IB-RET-002` projection; nothing consumes it yet. A split keeps part
+  minute) feeds 2d's `IB-RET-002` projection (the CLI registers it with
+  `Retention.add_rate_source`). A split keeps part
   1 open and locked, and every part repeats META, BLOBs and definitions. A signal that lands inside
   the close (a cancellation of its caller) does not cut it short either, though it then waits at most
   `CLOSE_STALL_S` more even on a disk still making progress: the close finishes, is ledgered
@@ -2468,8 +2470,8 @@ As built (where the build differs from, or settles, the text above)
   (`debug info information warn warning error critical`, case-insensitive). An event whose type
   value maps to no severity is unranked: `>=` and `>` let it through (`ccdd.model.meets_floor`,
   the rule `--min-type` uses, so `event.type >= error` and `--min-type error` show the same
-  events), `!=` is true as `not ==` is, and every other operator is false; `htime` is reserved
-  and refused (`IB-FLT-002`) until 2i.
+  events), `!=` is true as `not ==` is, and every other operator is false; `htime` is the header
+  time (2i), refused (`IB-FLT-002`) when no header profile in use has a time field.
 - Field predicates (`MSG.f`, bare `f`): a message is a candidate when it has the field. `in` is an
   `or` of `==`: every item is converted for every field on its own and the items a field cannot
   take (a label its enum lacks, wrong kind, bytes of the wrong size) are dropped for that
@@ -2717,7 +2719,8 @@ Deliverables
   otherwise a directory with `<message>.csv` per message plus `malformed.csv` (seq, time,
   stream, MID, code, offset, reason, hex), so malformed evidence is exported too.
   Columns: `rx_time_utc` (ISO 8601, microseconds), `rx_time_ns`, `seq`, `node`, `link`,
-  `mid`, optional header fields (and `pkt_time_utc` once 2i adds epochs), then payload
+  `mid`, optional header fields (a `pkt_time_utc` column is not implemented, see Deferred
+  below), then payload
   fields in CCDD order. Enum fields export labels (`--raw-enums` for numbers); floats
   use shortest round-trip `repr`; arrays (2j) are one cell `[1 2 3]`.
 - `text` is the `listen` line format; `jsonl` is the `listen --format json` record.
@@ -2772,8 +2775,8 @@ As built (where the build differs from, or settles, the text above)
   no `--count`.
 - Tables. The first column group is `rx_time_utc` (the second's date and time are cached, the text
   equals `ledger.format_ts`), `rx_time_ns`, `seq`, `node`, `link`, `mid`; then `hdr.<name>` for every
-  field of the message kind's header profile in profile order (`--header-fields`; `pkt_time_utc`
-  comes with the epochs of 2i), then the payload fields in CCDD order. `seq` is the recording's frame
+  field of the message kind's header profile in profile order (`--header-fields`; `pkt_time_utc` is
+  not implemented, see Deferred below), then the payload fields in CCDD order. `seq` is the recording's frame
   number (it joins to `malformed.csv` and to `replay`'s `frame=`); the packet's own sequence counter
   is the header field `hdr.sequence` of the shipped profiles. A payload field named like a column
   already taken becomes `<MESSAGE>.<field>`. Cells: ints as numbers; enum fields their label, or the
@@ -2874,7 +2877,8 @@ As built (where the build differs from, or settles, the text above)
   about once per run (`IB-EXP-001` warning, the first three named) and never deleted; the count of
   rows (summary, `export.stop`, per table) excludes the row the output refused (a stdout reader that
   went away).
-- Deferred: the decode worker pool (nothing near 60 s for an hour of recording); `pkt_time_utc` (2i);
+- Deferred: the `pkt_time_utc` column (the header time in UTC, `Header.time_ns` with the epochs of
+  2i) is not implemented: no export writes it, and `--header-fields` gives the raw `hdr.*` fields only;
   xlsx (Stage 6, where the 32767-character cell limit and the sheet row limit matter); an `exp-*`
   entry per future export bug.
 
@@ -2897,7 +2901,8 @@ Deliverables (each a profile key, validated with `IB-HDR-002` and file context)
   (`ib send ... --header field=N`); precedence send > message > profile default; names
   must be input fields of that profile and values must fit.
 - Configurable time epoch: `[time] epoch = "1980-01-06T00:00:00Z"`, `leap_seconds = N`;
-  `Header.time_ns` (UTC) on decode for filters (`htime`) and exports (`pkt_time_utc`).
+  `Header.time_ns` (UTC) on decode for filters (`htime`); the export column `pkt_time_utc` is not
+  implemented (see the export deferrals of 2h).
 - `HeaderProfile.length_window` and `frame_length(prefix) -> int | None` (None: need more
   bytes) for stream framing in 2k.
 - Codec rejects `mid_bits > 32` (S1).
@@ -2992,8 +2997,8 @@ As built (where the build differs from, or settles, the text above)
   has no `[time]` (Unix seconds): `examples/mock.toml` uses it, because `ib respond` (the mock vehicle)
   stamps its replies with the Unix clock, and a `[time]` table there would change bytes the 2i
   acceptance rules out. `ccsds_v1_cfs_tlm_cfe_time.toml` carries the cFE epoch: `examples/ironbird.toml`
-  (ground plus a real cFS, the config the `cfs` acceptance suite uses) names it, so `htime` and 2h's
-  `pkt_time_utc` are the right UTC instant for real telemetry without any user edit. A system that
+  (ground plus a real cFS, the config the `cfs` acceptance suite uses) names it, so `htime` is the right UTC
+  instant for real telemetry without any user edit. A system that
   mixes a mock and a real vehicle in one file gives each node its own profile. Also new:
   `cfe_msgid_v2_{cmd,tlm}.toml` (layout from `ccsds_hdr.h` and `cfe_msg_msgid_v2.c`: `mid_fields =
   ["subsystem_lo", "packet_type", "apid_lo"]`) and `ccsds_pec_tlm.toml` (PEC trailer, span
@@ -3062,9 +3067,9 @@ As built (where the build differs from, or settles, the text above)
   trailer check a frame in at most 2.5x the plain header's time.
 - Deferred: a second checksum per profile and trailer inputs; other algorithms (CRC-32, additive sums);
   header values in `ib respond` rules (a reply takes its message's CCDD values); the filter's reference
-  evaluators know no `htime`; `listen` and replay output do not show the header time (2h's
-  `pkt_time_utc` reads `Header.time_ns`; a 64-bit counter plus an epoch can pass year 9999, so the
-  export must clamp its formatting); a profile whose length field is not in the first
+  evaluators know no `htime`; `listen`, replay and export output do not show the header time (2h's
+  `pkt_time_utc` column is not implemented; a 64-bit counter plus an epoch can pass year 9999, so
+  formatting `Header.time_ns` there has to clamp); a profile whose length field is not in the first
   `length_window` bytes of a stream is 2k's concern when it validates links.
 
 ### 2j - Variable-length payloads
@@ -4341,12 +4346,7 @@ row, used by the single process and by every worker), `[export]` in `config.py`,
   single process included); a faster scan would help a crash-extended file. (11) A directory export (several CSV tables, one shared
   write buffer) whose write fails in a range that holds no damage or gaps fails at the end of a
   table's block, not at the row where one process would; the damage noted may then differ by what lies
-  between. A range with damage or gaps is exact. (12) Signals while a pool message is mid-transfer
-  (third review): `connection.wait` returns on the first bytes, then `recv_bytes` (or a `send_bytes`
-  of a job larger than the socket buffer to a worker still starting) blocks for the whole message
-  with no checkpoint. A worker stopped mid-send (`kill -STOP`, a debugger) therefore holds the parent
-  past SIGINT and SIGTERM until it resumes. Ctrl-Z of the whole process group is unaffected. Fix: own
-  message framing read and written in polled slices with a checkpoint between.
+  between. A range with damage or gaps is exact.
 
 ### Error codes added in Stage 2
 
@@ -4881,10 +4881,6 @@ CI gates beyond ruff, pyright and the tests (`.github/workflows/ci.yml`):
 
 Deferred (decisions open):
 
-- pytest is held below 9 and so carries PYSEC-2026-1845 (fixed in 9.0.3; accepted in
-  `tools/ci/audit-ignore.txt`). Verify pytest-benchmark and xdist on pytest 9, bump, drop the entry.
-- mypy does not yet cover `tests/` (pyright strict does): about 85 findings, mostly monkeypatching of
-  module attributes and re-exported names, to be cleaned up in a dedicated pass.
 - Authenticating the export pool's frames (an HMAC under a per-pool random key) is not done: the
   pipe is a private socketpair between the parent and its own children, so only a process of the
   same user could write to it, and such a process can already do anything the user can (ptrace,
