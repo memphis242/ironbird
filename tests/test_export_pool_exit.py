@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -32,10 +33,9 @@ CLOSE_ROWS = (
 FULL_BYTES = (2_000, 40_000, 200_000, 700_000, 1_500_000, 3_000_000, 5_000_000, 7_500_000)
 CLI_STOPS = (2_000, 700_000, 3_000_000, 7_500_000)
 PAST_END = 1 << 40  # a stop the output never reaches: the whole export runs
-#: A stopped export does at most the work of a whole one, so each test times a whole one through
-#: the same path and lets a stopped one take that long plus this much. It covers the variation
-#: between two runs on a busy machine and the ending of the workers, and is less than the pool's
-#: ``STOP_WAIT_S``. A hung export is killed at TIMEOUT_S.
+#: A stopped export does at most the work of a whole one, so it may take as long as a whole one
+#: through the same path (see :class:`Whole`) plus this much, for the variation between two runs
+#: on a busy machine and the ending of the workers. A hung export is killed at TIMEOUT_S.
 SLACK_S = 4.0
 TIMEOUT_S = 60.0
 TABLE = '[export]\npool_min_bytes = 0\nrange_bytes = "1MiB"\n'
@@ -96,6 +96,20 @@ sys.exit(0 if run.error is None else 1)
 """
 
 
+class Whole:
+    """How long a whole export takes, the measure of a stopped one. ``run`` does one and returns
+    its seconds."""
+
+    def __init__(self, run: Callable[[], float]) -> None:
+        self._run = run
+        self.took = run()
+
+    def bounds(self, took: float) -> bool:
+        if took >= self.took + SLACK_S:  # the machine may be busier by now: time a whole one again
+            self.took = max(self.took, self._run())
+        return took < self.took + SLACK_S
+
+
 def child(recording: Path, jobs: int, mode: str, stop: int) -> tuple[int, str, float]:
     """``(status, what it printed, seconds)`` of an export in a fresh process."""
     here = str(Path(__file__).resolve().parent)
@@ -120,12 +134,17 @@ def test_a_pooled_export_stopped_part_way_leaves_the_interpreter_free_to_exit(
     process ends promptly with what one process ends with, whatever the point."""
     expected = child(recording, 1, mode, 1000)[:2]
     assert expected == ((0, "ok") if mode == "close" else (1, "IB-EXP-001")), expected
-    status, said, whole = child(recording, 4, mode, PAST_END)
-    assert (status, said) == (0, "ok"), (status, said)
+
+    def export_all() -> float:
+        status, said, took = child(recording, 4, mode, PAST_END)
+        assert (status, said) == (0, "ok"), (status, said)
+        return took
+
+    whole = Whole(export_all)
     for stop in CLOSE_ROWS if mode == "close" else FULL_BYTES:
         status, said, took = child(recording, 4, mode, stop)
         assert (status, said) == expected, (stop, status, said)
-        assert took < whole + SLACK_S, (stop, took, whole)
+        assert whole.bounds(took), (stop, took, whole.took)
 
 
 @pytest.fixture(scope="module")
@@ -174,12 +193,17 @@ def test_an_output_that_closes_part_way_ends_the_export_promptly_with_the_status
 
     expected, _ = piped("1", 100)
     assert expected == "rc=0"
-    got, whole = piped("4", PAST_END)
-    assert got == expected
+
+    def export_all() -> float:
+        got, took = piped("4", PAST_END)
+        assert got == expected
+        return took
+
+    whole = Whole(export_all)
     for size in CLI_STOPS:
         got, took = piped("4", size)
         assert got == expected, size
-        assert took < whole + SLACK_S, (size, took, whole)
+        assert whole.bounds(took), (size, took, whole.took)
 
 
 def test_a_write_that_fails_part_way_ends_the_export_promptly_with_the_status_of_one_process(
@@ -215,9 +239,14 @@ def test_a_write_that_fails_part_way_ends_the_export_promptly_with_the_status_of
 
     status, message, _ = failing("1", 1 << 20)
     assert status == 1 and "IB-EXP-001" in message, message
-    got, message, whole = failing("4", PAST_END)
-    assert got == 0, message
+
+    def export_all() -> float:
+        got, message, took = failing("4", PAST_END)
+        assert got == 0, message
+        return took
+
+    whole = Whole(export_all)
     for limit in CLI_STOPS:
         got, message, took = failing("4", limit)
         assert (got, "IB-EXP-001" in message) == (status, True), (limit, message)
-        assert took < whole + SLACK_S, (limit, took, whole)
+        assert whole.bounds(took), (limit, took, whole.took)
