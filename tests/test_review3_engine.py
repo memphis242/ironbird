@@ -137,14 +137,31 @@ def test_slow_reader_receives_every_line_when_listen_ends_normally(
 def test_dropped_stdout_lines_get_one_coded_line_a_ledger_count_and_exit_4(
     mock_config_path: Path, tmp_path: Path, state_dir: Path
 ) -> None:
-    proc, errfile = start_blocked_listen(mock_config_path, tmp_path, "--timeout", "1")
+    count = 4000  # at over 200 bytes a line, more than the writer's queue and the pipe hold
+    errfile = tmp_path / "err.txt"
+    proc = subprocess.Popen(
+        cli_argv(
+            mock_config_path,
+            "listen",
+            "fc",
+            "--count",
+            str(count),
+            "--format",
+            "json",
+            "--timeout",
+            "120",
+        ),
+        stdout=subprocess.PIPE,  # unread until the run is over
+        stderr=errfile.open("w"),
+    )
     try:
-        # The run ends at the timeout; shutdown then waits for the reader of the full pipe.
-        wait_for_file_text(errfile, Code.OUT_WAITING.value, proc, timeout=20)
-        assert proc.poll() is None
+        wait_for_file_text(errfile, "listening", proc, timeout=60)
+        send_burst(mock_config_path, count)  # lossless: every packet becomes a line
+        # The run ends at the count; shutdown then waits for the reader of the full pipe.
+        wait_for_file_text(errfile, Code.OUT_WAITING.value, proc, timeout=60)
         assert proc.stdout is not None
-        proc.stdout.read()
-        proc.wait(timeout=15)
+        out = proc.stdout.read()
+        proc.wait(timeout=30)
     finally:
         kill_quietly(proc)
     err = errfile.read_text()
@@ -152,6 +169,7 @@ def test_dropped_stdout_lines_get_one_coded_line_a_ledger_count_and_exit_4(
     assert err.count(Code.OUT_LOST.value) == 1, err
     (lost,) = events_named(state_dir, Code.OUT_LOST.value)
     assert lost["stdout_lost"] > 0
+    assert out.count(b"\n") + lost["stdout_lost"] == count  # each line delivered or counted
 
 
 def test_signal_cuts_the_final_drain_short_and_counts_what_was_abandoned(
