@@ -38,7 +38,7 @@ from ironbird.notice import Level
 from ironbird.seqstate import MAX_BATCH, PRIME_TAKE_WITHIN_S, SequenceStore
 from ironbird.transport.udp import SEND_WAIT_S, UdpThreadSender, UdpTransport
 from ledgerutil import records_in_order
-from recutil import CLI_MAIN, EXAMPLES, Proc, run_ib
+from recutil import CLI_MAIN, EXAMPLES, PACED_BURST, Proc, run_ib
 from replayutil import child_env, write_config_58k
 
 MS = 1_000_000
@@ -1337,10 +1337,29 @@ def ledger_events(tmp_path: Path) -> list[dict[str, Any]]:
 
 
 def ib_send(
-    tmp_path: Path, config: Path, env: dict[str, str], *args: str
+    tmp_path: Path, config: Path, env: dict[str, str], *args: str, preface: str = ""
 ) -> tuple[Proc, list[str]]:
     argv = ["-c", str(config), "send", "fc", *args]
-    return Proc(tmp_path, f"send{time.monotonic_ns()}", argv, env), argv
+    return Proc(tmp_path, f"send{time.monotonic_ns()}", argv, env, preface=preface), argv
+
+
+def paced_by_receiver(port: int) -> str:
+    """Run before ``ib`` in a child: the pacer thread's send waits, every
+    :data:`recutil.PACED_BURST` packets, until the socket on ``port`` has been read empty, so a
+    burst loses nothing however late the receiver runs."""
+    return (
+        "import itertools, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+        "from recutil import udp_rx_queued, wait_until\n"
+        "from ironbird.transport import udp\n"
+        "_send = udp.UdpThreadSender.send\n"
+        "_count = itertools.count()\n"
+        "def _paced(self, data, stop):\n"
+        f"    if next(_count) % {PACED_BURST} == 0:\n"
+        f"        wait_until(lambda: udp_rx_queued({port}) == 0, timeout=60)\n"
+        "    return _send(self, data, stop)\n"
+        "udp.UdpThreadSender.send = _paced\n"
+    )
 
 
 # An --at start is one ib can keep only if it is ready before it. A start that ib's own startup
@@ -1607,12 +1626,13 @@ def test_a_long_series_ledgers_its_first_packets_and_counts_the_rest(
 ) -> None:
     config, port, env = setup
     with sink_for(port) as sink:
-        done = run_ib(
-            tmp_path, ["-c", str(config), "send", "fc", "MOCK_NOOP", "--repeat", "700"], env
-        )
-        assert done.returncode == 0, done.stderr
-        time.sleep(0.2)
-        assert sink.count == 700
+        preface = paced_by_receiver(port)
+        proc, _ = ib_send(tmp_path, config, env, "MOCK_NOOP", "--repeat", "700", preface=preface)
+        try:
+            assert proc.finish(timeout=60) == 0, proc.stderr
+        finally:
+            proc.kill()
+        wait_for_packets(sink, 700)
     events = ledger_events(tmp_path)
     full = [e for e in events if e["event"] == "tx.command"]
     windows = [e for e in events if e["event"] == "tx.command.window"]
@@ -1621,6 +1641,7 @@ def test_a_long_series_ledgers_its_first_packets_and_counts_the_rest(
     assert sum(w["sent"] for w in windows) == 100
     assert outcome["sent"] == 700 == outcome["totals"]["sent"]
     assert outcome["last_sequence"] - outcome["first_sequence"] == 699
+    assert outcome["pacer"]["direct"] is True  # the send that the receiver paced
 
 
 def test_one_millisecond_period_runs_and_accounts_for_every_slot(
@@ -2276,7 +2297,7 @@ def test_a_far_start_takes_its_seat_before_the_start_not_at_it(
     import fcntl
 
     config, port, env = setup
-    hold_s = 0.4
+    hold_s = 2.0  # a packet held back by the lock is this late, less the 25 ms before the start
     lead = 4 * SEC
     state = tmp_path / "state"
     for _ in range(AT_ATTEMPTS):
@@ -2326,7 +2347,7 @@ def test_a_far_start_takes_its_seat_before_the_start_not_at_it(
         if start - waiting < PRIME_WITHIN_NS + WAITING_HEADROOM_NS:  # not the far case
             lead = longer_lead(lead, waiting - launched)
             continue
-        assert first < hold_s * SEC / 2, (
+        assert 0 <= first < hold_s * SEC / 2, (  # not early, and not held until the lock is free
             f"the first packet came {first / MS:.0f} ms after its start"
         )
         return
@@ -2342,9 +2363,9 @@ def test_two_series_at_once_to_one_node_and_mid_take_unique_counts_with_no_resta
     config, port, env = setup
     each = 300
     with sink_for(port) as sink:
-        procs = [
-            ib_send(tmp_path, config, env, "MOCK_NOOP", "--repeat", str(each))[0] for _ in range(2)
-        ]
+        preface = paced_by_receiver(port)
+        args = ("MOCK_NOOP", "--repeat", str(each))
+        procs = [ib_send(tmp_path, config, env, *args, preface=preface)[0] for _ in range(2)]
         try:
             for proc in procs:
                 assert proc.finish(timeout=60) == 0, proc.stderr
