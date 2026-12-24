@@ -23,7 +23,15 @@ from ironbird.recording import format as fmt
 from ironbird.recording import inspect as rec_inspect
 from ironbird.recording.format import MarkKind, RecordType
 from ironbird.recording.reader import Item, RecordingReader
-from recutil import Proc, run_ib, send_datagrams, write_config
+from recutil import (
+    PACED_BURST,
+    Proc,
+    run_ib,
+    send_datagrams,
+    udp_rx_queued,
+    wait_until,
+    write_config,
+)
 
 
 @pytest.fixture
@@ -54,6 +62,14 @@ def ledger_events(tmp_path: Path) -> list[dict[str, Any]]:
 def read(path: Path) -> list[Any]:
     with RecordingReader(path) as reader:
         return list(reader.frames())
+
+
+def frames_so_far(path: Path) -> int:
+    """The frames readable in a recording that may still be written."""
+    try:
+        return len(read(path))
+    except IronbirdError:  # not yet readable: the file or its head is not there yet
+        return 0
 
 
 # -- ib record --
@@ -151,9 +167,9 @@ def test_record_split_makes_parts(tmp_path: Path, env: dict[str, str], mock_code
     big = mock_codec.encode_telemetry("MOCK_HK").data + bytes(1300)  # oversize-free, junk tail
     try:
         rec.wait_for("listening")
-        for _ in range(4):
-            send_datagrams(telemetry, [big] * 400, pause=0.0004)
-            time.sleep(0.2)
+        for _ in range(1600 // PACED_BURST):  # as fast as the recorder reads: none is dropped
+            send_datagrams(telemetry, [big] * PACED_BURST)
+            wait_until(lambda: udp_rx_queued(telemetry) == 0, timeout=60)
         rec.popen.send_signal(signal.SIGTERM)
         assert rec.finish() == 128 + signal.SIGTERM
     finally:
@@ -167,7 +183,7 @@ def test_record_split_makes_parts(tmp_path: Path, env: dict[str, str], mock_code
         with RecordingReader(part) as reader:
             assert reader.meta.part == number
         total += report.frames
-    assert total >= 1000
+    assert total == 1600  # nothing is lost at a part boundary
 
 
 def test_record_usage_errors_exit_2(tmp_path: Path, env: dict[str, str]) -> None:
@@ -195,7 +211,7 @@ def test_sigterm_closes_the_recording_with_a_trailer_and_a_signal_mark(
     try:
         rec.wait_for("listening")
         send_datagrams(telemetry, [hk(mock_codec)] * 10, pause=0.005)
-        time.sleep(0.2)
+        wait_until(lambda: frames_so_far(out) >= 10, timeout=60)
         rec.popen.send_signal(signal.SIGTERM)
         assert rec.finish() == 128 + signal.SIGTERM
     finally:
@@ -368,7 +384,7 @@ def test_respond_record_holds_both_directions(tmp_path: Path, env: dict[str, str
         for command in ("MOCK_NOOP", "MOCK_NOOP"):
             sent = run_ib(tmp_path, ["send", "fc", command], env)
             assert sent.returncode == 0, sent.stderr
-        time.sleep(0.3)
+        wait_until(lambda: frames_so_far(out) >= 4, timeout=60)  # both commands and replies
         respond.popen.send_signal(signal.SIGTERM)
         assert respond.finish() == 128 + signal.SIGTERM
     finally:

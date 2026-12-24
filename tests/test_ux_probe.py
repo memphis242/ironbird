@@ -334,7 +334,9 @@ def test_prune_explains_that_a_session_changed_in_the_last_minutes_is_protected(
 
 
 def _hole(tmp_path: Path, env: dict[str, str]) -> Proc:
-    return Proc(tmp_path, "rx", ["respond", "--as", "fc", "--timeout", "5"], env)
+    """A responder that outlives the sends made to it: the test ends it, and its own timeout only
+    cleans up after a test run that was killed."""
+    return Proc(tmp_path, "rx", ["respond", "--as", "fc", "--timeout", "120"], env)
 
 
 def test_a_fault_injected_send_says_so(tmp_path: Path, env: dict[str, str]) -> None:

@@ -243,13 +243,16 @@ def test_a_header_profile_without_a_length_field_is_a_coded_link_error(
 
 
 def test_a_recording_over_the_line_holds_the_bytes_the_line_carried_and_resyncs_once_per_burst(
-    tmp_path: Path, bridge: PtyBridge, configs: dict[str, Path], env: dict[str, str]
+    tmp_path: Path, bridge: PtyBridge, env: dict[str, str]
 ) -> None:
     out = tmp_path / "serial.ibrec"
-    recorder = Proc(
-        tmp_path, "rec", ["-c", str(configs["ground"]), "record", "-o", str(out), "--quiet"], env
+    # an idle limit far above any stall between the pieces of one packet, so that a slow host
+    # does not cut a packet in two
+    config = serial_config(
+        tmp_path, "ground.toml", bridge.a.path, "ground", framing="framing = { max_idle_ms = 500 }"
     )
-    bursts = 12
+    recorder = Proc(tmp_path, "rec", ["-c", str(config), "record", "-o", str(out), "--quiet"], env)
+    bursts = 4  # each wait for a frame takes the idle limit: the line is silent after it
     try:
         recorder.wait_for("recording: listening on")
         bridge.split_into("a", 7)  # the line delivers in odd pieces
