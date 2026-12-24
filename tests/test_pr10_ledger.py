@@ -6,7 +6,10 @@ import errno
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from ironbird.config import LedgerConfig
 from ironbird.errors import Code
@@ -16,10 +19,13 @@ from ironbird.ledgertiers import Admit, EvidenceSampler
 from ironbird.notice import Notice
 from ironbird.units import MIB
 from support.faultfs import FakeClock, FaultFs, Rule
+from virtualclock import virtual_clock
 
 
 class Rig:
-    def __init__(self, tmp_path: Path, *, long: bool = False, **options: Any) -> None:
+    def __init__(
+        self, tmp_path: Path, *, long: bool = False, join_timeout_s: float = 1.0, **options: Any
+    ) -> None:
         self.fs = FaultFs()
         self.clock = FakeClock()
         self.shown: list[Notice] = []
@@ -34,7 +40,7 @@ class Rig:
             config=config,
             fs=self.fs,
             clock=self.clock,
-            join_timeout_s=1.0,
+            join_timeout_s=join_timeout_s,
             open_timeout_s=1.0,
             sleep=lambda _s: None,
             writer_poll_s=3600.0,
@@ -164,7 +170,7 @@ def test_an_exception_after_a_job_does_not_end_the_writer_thread(tmp_path: Path)
 def test_the_exit_waits_share_one_budget_instead_of_each_taking_the_full_time(
     tmp_path: Path,
 ) -> None:
-    rig = Rig(tmp_path)
+    rig = Rig(tmp_path, join_timeout_s=3.0)
     rig.ledger.begin_exit()
     rig.fs.block("write")
     rig.ledger.record_tx("tx.command", "NOOP", "fc", node="fc")
@@ -172,12 +178,12 @@ def test_the_exit_waits_share_one_budget_instead_of_each_taking_the_full_time(
     first = rig.ledger.finish()
     second = rig.ledger.close()
     elapsed = time.monotonic() - start
-    assert elapsed < 1.6, elapsed  # join_timeout_s is 1.0: not 2.0
+    assert elapsed < 5.0, elapsed  # join_timeout_s is 3.0: once, not 6.0
     assert first.unlogged == 1 and second.unlogged == 1
 
 
 def test_a_signal_during_the_exit_wait_ends_it_early(tmp_path: Path) -> None:
-    rig = Rig(tmp_path)
+    rig = Rig(tmp_path, join_timeout_s=30.0)
     aborted = threading.Event()
     rig.ledger.begin_exit(abort=aborted.is_set)
     rig.fs.block("write")
@@ -185,16 +191,18 @@ def test_a_signal_during_the_exit_wait_ends_it_early(tmp_path: Path) -> None:
     threading.Timer(0.15, aborted.set).start()
     start = time.monotonic()
     report = rig.ledger.finish()
-    assert time.monotonic() - start < 0.8
+    assert time.monotonic() - start < 10.0  # far short of the 30 s budget
     assert report.unlogged == 1
 
 
-def test_wait_budget_spends_time_once_and_reports_timeouts() -> None:
-    budget = WaitBudget(0.2)
-    never = threading.Event()
-    start = time.monotonic()
-    assert not budget.wait(never) and not budget.wait(never)
-    assert time.monotonic() - start < 0.5 and budget.left == 0.0
+def test_wait_budget_spends_time_once_and_reports_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = virtual_clock(monkeypatch)
+    budget = WaitBudget(10.0)
+    never = SimpleNamespace(wait=clock.hang)
+    assert not budget.wait(never) and not budget.wait(never)  # type: ignore[arg-type]
+    assert clock.now == pytest.approx(10.0, abs=0.001) and budget.left == 0.0
     done = threading.Event()
     done.set()
     assert budget.wait(done)  # an already finished job is seen even with no time left
@@ -209,14 +217,14 @@ def test_a_gated_warning_never_runs_its_gate_on_the_calling_thread(tmp_path: Pat
 
     def slow_gate(code: Code) -> bool:
         seen.append(threading.current_thread().name)
-        release.wait(5)
+        release.wait(30)
         return True
 
     rig = Rig(tmp_path, warn_gate=slow_gate)
     start = time.monotonic()
     rig.ledger.warn(Code.LED_RESERVE, "x", gated=True)
     rig.ledger.tick()
-    assert time.monotonic() - start < 0.5
+    assert time.monotonic() - start < 10.0  # the gate itself takes 30 s
     assert not rig.shown  # not decided yet, nothing blocks
     release.set()
     rig.ledger.close()
@@ -226,12 +234,12 @@ def test_a_gated_warning_never_runs_its_gate_on_the_calling_thread(tmp_path: Pat
 
 def test_a_gate_that_never_answers_does_not_hold_the_exit_past_the_budget(tmp_path: Path) -> None:
     release = threading.Event()
-    rig = Rig(tmp_path, warn_gate=lambda _code: release.wait(10))
+    rig = Rig(tmp_path, warn_gate=lambda _code: release.wait(30))
     rig.ledger.begin_exit()
     rig.ledger.warn(Code.LED_RESERVE, "x", gated=True)
     start = time.monotonic()
     rig.ledger.finish()
-    assert time.monotonic() - start < 1.6
+    assert time.monotonic() - start < 10.0  # the gate itself takes 30 s
     assert [n.code for n in rig.shown] == [Code.LED_RESERVE]  # a rate limit never causes silence
     release.set()
     rig.ledger.close()

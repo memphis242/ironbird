@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import os
 import threading
-import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,20 +17,22 @@ from ironbird.ledger import ExitReport
 from ironbird.ledgergate import WaitBudget
 from ironbird.notice import Level, Notice
 from test_pr10_ledger import Rig
+from virtualclock import virtual_clock
 
 # -- F1: a signal leaves the final ledger write a short floor ----
 
 
-def test_a_wait_after_the_signal_gets_only_its_floor() -> None:
+def test_a_wait_after_the_signal_gets_only_its_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = virtual_clock(monkeypatch)
     budget = WaitBudget(5.0, abort=lambda: True)
-    never = threading.Event()
-    assert not budget.wait(never)  # the signal ends this wait; the budget is aborted
-    started = time.monotonic()
-    assert not budget.wait(never)
-    assert time.monotonic() - started < 0.1  # no floor asked: no wait
-    started = time.monotonic()
-    assert not budget.wait(never, floor=0.2)
-    assert 0.15 < time.monotonic() - started < 0.6  # the floor, once
+    never = SimpleNamespace(wait=clock.hang)
+    assert not budget.wait(never)  # type: ignore[arg-type]  # the signal ends this wait
+    started = clock.now
+    assert not budget.wait(never)  # type: ignore[arg-type]
+    assert clock.now - started < 0.001  # no floor asked: no wait
+    started = clock.now
+    assert not budget.wait(never, floor=0.2)  # type: ignore[arg-type]
+    assert clock.now - started == pytest.approx(0.2, abs=0.001)  # the floor, once
 
 
 def test_a_floor_lets_a_job_that_ends_within_it_count_as_finished() -> None:

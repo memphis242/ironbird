@@ -81,7 +81,7 @@ def test_a_short_commands_start_does_not_wait_for_the_notices_file(tmp_path: Pat
     rig = Rig(tmp_path, RetentionConfig(), long=False, notices=Notices(tmp_path / "st", fs=fs))
     start = time.monotonic()
     rig.retention.start()
-    assert time.monotonic() - start < 0.5
+    assert time.monotonic() - start < 10.0  # the hung open takes 30 s
     assert gate.entered.wait(5)  # the scan thread is the one stuck on it
     gate.gate.set()  # type: ignore[union-attr]
     rig.settle()
@@ -104,7 +104,7 @@ def test_a_long_sessions_poll_and_warnings_do_not_wait_for_the_notices_file(
     start = time.monotonic()
     rig.retention.poll()  # handles the scan: warns through the gate, which is stuck
     rig.ledger.tick()
-    assert time.monotonic() - start < 0.5
+    assert time.monotonic() - start < 10.0  # the hung open takes 30 s
     assert gate.entered.wait(5)
     gate.gate.set()  # type: ignore[union-attr]
     rig.ledger.close()
