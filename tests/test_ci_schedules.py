@@ -2,7 +2,9 @@
 full set once, a draft PR a reduced set, and each scheduled cron drives exactly the jobs meant for
 it. The ``if:`` conditions are parsed and evaluated, so a cron string edited in ``on.schedule`` but
 not in a job's ``if``, or a new job left out of the gate, fails here instead of silently turning a
-check off. The gate's and the schedule report's scripts are run against made-up results."""
+check off. The gate's and the schedule report's scripts are run against made-up results, and the
+inputs and outputs of the pinned actions, which actionlint cannot see, are checked against
+tables."""
 
 from __future__ import annotations
 
@@ -11,6 +13,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -141,8 +145,17 @@ def _context(
     }
 
 
-def _render(template: str, context: dict[str, object]) -> str:
-    return re.sub(r"\$\{\{(.*?)\}\}", lambda m: str(_evaluate(m.group(1), context) or ""), template)
+def _text(value: object) -> str:
+    """A value as GitHub writes it into a string."""
+    if isinstance(value, bool):
+        return str(value).lower()
+    return "" if value is None else str(value)
+
+
+def _render(template: object, context: dict[str, object]) -> str:
+    return re.sub(
+        r"\$\{\{(.*?)\}\}", lambda m: _text(_evaluate(m.group(1), context)), _text(template)
+    )
 
 
 def _jobs_run(
@@ -203,8 +216,14 @@ def test_a_draft_runs_only_the_reduced_set() -> None:
     assert _jobs_run(event="pull_request", draft=True) == DRAFT_JOBS | {GATE}
 
 
+def test_there_are_no_other_triggers() -> None:
+    assert set(_triggers()) == {"push", "pull_request", "workflow_dispatch", "schedule"}
+
+
 def test_manual_dispatch_adds_the_audits_and_optionally_fuzzing() -> None:
-    assert "fuzz" in _triggers()["workflow_dispatch"]["inputs"]
+    fuzz = _triggers()["workflow_dispatch"]["inputs"]["fuzz"]
+    assert fuzz["type"] == "boolean"
+    assert fuzz["default"] is False
     manual = _full_set() | WEEKLY_JOBS | {GATE}
     assert _jobs_run(event="workflow_dispatch") == manual
     assert _jobs_run(event="workflow_dispatch", fuzz=True) == manual | NIGHTLY_JOBS
@@ -250,8 +269,15 @@ def test_the_gate_waits_for_the_full_set_and_cannot_be_skipped_by_a_failure() ->
     # Without always() a failed or cancelled job skips the gate, and GitHub lets a skipped
     # required check pass.
     assert re.match(r"always\(\) &&", gate["if"])
-    assert "continue-on-error" not in gate
-    assert not [n for n in _full_set() if "continue-on-error" in _workflow()["jobs"][n]]
+    assert "if" not in _script(GATE)
+
+
+def test_no_job_or_step_behind_the_gate_may_fail_quietly() -> None:
+    jobs = _workflow()["jobs"]
+    for name in sorted(_full_set() | {GATE}):
+        # el8 matrix legs included: a best-effort image skips its steps, it does not ignore them
+        assert "continue-on-error" not in jobs[name], name
+        assert not [s for s in jobs[name]["steps"] if "continue-on-error" in s], name
 
 
 def test_only_the_full_set_on_a_pr_or_main_reports_as_gate() -> None:
@@ -262,25 +288,39 @@ def test_only_the_full_set_on_a_pr_or_main_reports_as_gate() -> None:
     assert _render(name, _context(event="workflow_dispatch")) != GATE
 
 
+_GATE_EVENTS: dict[str, dict[str, Any]] = {
+    "ready": {"event": "pull_request"},
+    "draft": {"event": "pull_request", "draft": True},
+    "main": {"event": "push"},
+    "manual": {"event": "workflow_dispatch"},
+}
+
+
 @needs_jq
 @pytest.mark.parametrize(
-    ("draft", "needs", "passes"),
+    ("event", "needs", "passes"),
     [
-        (False, _needs_json(checks="success", el8_cfs="success"), True),
-        (False, _needs_json(checks="success", el8_cfs="failure"), False),
-        (False, _needs_json(checks="cancelled", el8_cfs="success"), False),
-        (False, _needs_json(checks="success", el8_cfs="skipped"), False),
-        (True, _needs_json(checks="success", el8_cfs="skipped"), True),
-        (True, _needs_json(checks="failure", el8_cfs="skipped"), False),
-        (False, "", False),
-        (False, "{}", False),
-        (False, "not json", False),
+        ("ready", _needs_json(checks="success", el8_cfs="success"), True),
+        ("ready", _needs_json(checks="success", el8_cfs="failure"), False),
+        ("ready", _needs_json(checks="cancelled", el8_cfs="success"), False),
+        ("ready", _needs_json(checks="success", el8_cfs="skipped"), False),
+        ("main", _needs_json(checks="success", el8_cfs="skipped"), False),
+        ("manual", _needs_json(checks="success", el8_cfs="skipped"), False),
+        ("draft", _needs_json(checks="success", el8_cfs="skipped"), True),
+        ("draft", _needs_json(checks="failure", el8_cfs="skipped"), False),
+        ("ready", "", False),
+        ("ready", "{}", False),
+        ("ready", "not json", False),
     ],
 )
-def test_the_gate_script(draft: bool, needs: str, passes: bool) -> None:
+def test_the_gate_script(event: str, needs: str, passes: bool) -> None:
+    step = _script(GATE)
+    assert step["env"]["NEEDS"] == "${{ toJSON(needs) }}"
+    context = _context(**_GATE_EVENTS[event])
+    env = {name: _render(v, context) for name, v in step["env"].items() if name != "NEEDS"}
     done = subprocess.run(
-        ["bash", "-e", "-c", _script(GATE)["run"]],
-        env={**os.environ, "NEEDS": needs, "DRAFT": str(draft).lower()},
+        ["bash", "-e", "-c", step["run"]],
+        env={**os.environ, **env, "NEEDS": needs},
         capture_output=True,
         text=True,
         check=False,
@@ -296,44 +336,78 @@ def test_the_report_covers_every_job_and_alone_may_write_issues() -> None:
     workflow = _workflow()
     jobs = workflow["jobs"]
     assert set(jobs[REPORT]["needs"]) == set(jobs) - {GATE, REPORT}
-    assert "!cancelled()" in jobs[REPORT]["if"]  # else a failed job skips the report of it
+    # always(): a failed, timed out or cancelled job must not skip the report of it
+    assert jobs[REPORT]["if"] == "always() && github.event_name == 'schedule'"
     assert workflow["permissions"] == {"contents": "read"}
     assert {name for name, job in jobs.items() if "permissions" in job} == {REPORT}
-    assert jobs[REPORT]["permissions"]["issues"] == "write"
+    assert jobs[REPORT]["permissions"] == {"contents": "read", "actions": "read", "issues": "write"}
 
 
-def test_the_report_names_the_schedule_that_ran() -> None:
-    name = _script(REPORT)["env"]["SCHEDULE"]
-    nightly, weekly = _cron_of(NIGHTLY_JOBS), _cron_of(WEEKLY_JOBS)
-    assert "nightly" in _render(name, _context(event="schedule", schedule=nightly))
-    assert "weekly" in _render(name, _context(event="schedule", schedule=weekly))
+def test_the_report_step_hands_the_script_the_schedule_that_ran() -> None:
+    step = _script(REPORT)
+    assert step["run"] == 'tools/ci/report-schedule.sh "$SCHEDULE"'
+    env = dict(step["env"])
+    schedule = env.pop("SCHEDULE")
+    assert env == {
+        "GH_TOKEN": "${{ github.token }}",
+        "GH_REPO": "${{ github.repository }}",
+        "NEEDS": "${{ toJSON(needs) }}",
+    }
+    for jobs, name in ((NIGHTLY_JOBS, "nightly"), (WEEKLY_JOBS, "weekly audit")):
+        context = _context(event="schedule", schedule=_cron_of(jobs))
+        assert _render(schedule, context) == name
 
 
-# Answers `gh issue list` from ISSUES and `gh api` from FAKE_JOBS (empty: the call fails), and logs
-# the first three words of every call.
-_FAKE_GH = """#!/usr/bin/env bash
-echo "$1 $2 $3" >> "$CALLS"
-case "$1 $2" in
-    "issue list") printf '%s' "$ISSUES" ;;
-    "api "*) [ -n "$FAKE_JOBS" ] || exit 1; echo "$FAKE_JOBS" ;;
-    "issue create" | "issue edit") printf '%s\\n' "$@" > "$CALLS.body" ;;
-esac
+# Logs the whole argv of every call. Answers `issue list` from ISSUES, `api` from FAKE_JOBS (empty:
+# the call fails) and `issue create` with a URL; a call whose argv starts with FAIL fails.
+_FAKE_GH = (
+    f"#!{sys.executable}\n"
+    + """
+import json, os, sys
+
+args = sys.argv[1:]
+with open(os.environ["CALLS"], "a") as log:
+    log.write(json.dumps(args) + "\\n")
+if os.environ["FAIL"] and " ".join(args).startswith(os.environ["FAIL"]):
+    sys.exit("HTTP 502: Bad Gateway")
+if args[:2] == ["issue", "list"]:
+    print(os.environ["ISSUES"])
+elif args[0] == "api":
+    if not os.environ["FAKE_JOBS"]:
+        sys.exit(1)
+    print(os.environ["FAKE_JOBS"])
+elif args[:2] == ["issue", "create"]:
+    print("https://github.invalid/owner/repo/issues/9")
 """
+)
+
+_RUN_URL = "https://github.invalid/owner/repo/actions/runs/42"
+_TITLE = "Scheduled CI is failing: nightly"
+_NEW_URL = "https://github.invalid/owner/repo/issues/9"
 
 
-def _report(tmp_path: Path, *, needs: str, issues: list[dict[str, object]], jobs: str) -> list[str]:
-    """The writing `gh` calls that report-schedule.sh makes, each as its first three words."""
+def _report(
+    tmp_path: Path,
+    *,
+    needs: str,
+    issues: list[dict[str, object]] | None = None,
+    jobs: str = "- fuzz grammar: failure",
+    fail: str = "",
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]], list[str]]:
+    """Run report-schedule.sh as run 42 of the nightly. Returns the finished process, the argv of
+    every `gh` call (issue bodies and the jq filter replaced by a placeholder), and the bodies."""
     gh = tmp_path / "gh"
     gh.write_text(_FAKE_GH)
     gh.chmod(0o755)
-    calls = tmp_path / "calls"
+    calls_file = tmp_path / "calls"
     done = subprocess.run(
         [str(REPORT_SCRIPT), "nightly"],
         env={
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
-            "CALLS": str(calls),
-            "ISSUES": json.dumps(issues),
+            "CALLS": str(calls_file),
+            "ISSUES": json.dumps(issues or []),
             "FAKE_JOBS": jobs,
+            "FAIL": fail,
             "NEEDS": needs,
             "GH_REPO": "owner/repo",
             "GITHUB_RUN_ID": "42",
@@ -345,12 +419,50 @@ def _report(tmp_path: Path, *, needs: str, issues: list[dict[str, object]], jobs
         check=False,
         timeout=30,
     )
-    assert done.returncode == 0, done.stdout + done.stderr
-    return [c for c in calls.read_text().splitlines() if not c.startswith(("issue list", "api"))]
+    lines = calls_file.read_text().splitlines() if calls_file.exists() else []
+    calls: list[list[str]] = [json.loads(line) for line in lines]
+    bodies: list[str] = []
+    for call in calls:
+        for flag, placeholder in (("--body", "BODY"), ("--jq", "FILTER")):
+            if flag in call:
+                at = call.index(flag) + 1
+                if flag == "--body":
+                    bodies.append(call[at])
+                call[at] = placeholder
+    return done, calls, bodies
 
 
-def _issue(number: int, state: str, title: str = "Scheduled CI is failing: nightly") -> Any:
-    return {"number": number, "title": title, "state": state}
+def _issue(
+    number: int, state: str, title: str = _TITLE, run: int | None = None
+) -> dict[str, object]:
+    marker = "" if run is None else f"<!-- run:{run} -->\n"
+    return {"number": number, "title": title, "state": state, "body": f"{marker}old text"}
+
+
+_LIST = ["issue", "list", "--label", "scheduled-ci", "--state", "all", "--limit", "100"]
+_LIST += ["--json", "number,title,state,body"]
+_API = ["api", "--paginate", "repos/owner/repo/actions/runs/42/jobs?per_page=100", "--jq", "FILTER"]
+_LABEL = ["label", "create", "scheduled-ci", "--force", "--color", "B60205", "--description"]
+_LABEL += ["A scheduled CI run is failing (managed by tools/ci/report-schedule.sh)"]
+_CREATE = ["issue", "create", "--title", _TITLE, "--label", "scheduled-ci", "--body", "BODY"]
+_ASSIGN = ["issue", "edit", _NEW_URL, "--add-assignee", "owner"]
+_OPEN_NEW = [_LABEL, _CREATE, _ASSIGN]
+
+
+def _edit(number: int) -> list[str]:
+    return ["issue", "edit", str(number), "--body", "BODY"]
+
+
+def _reopen(number: int) -> list[str]:
+    return ["issue", "reopen", str(number), "--comment", f"Failing again: {_RUN_URL}"]
+
+
+def _close(number: int) -> list[list[str]]:
+    """A pass records its run in the issue, then closes it."""
+    return [
+        _edit(number),
+        ["issue", "close", str(number), "--comment", f"Passed again: {_RUN_URL}"],
+    ]
 
 
 _FAILED = _needs_json(checks="success", fuzz="failure", audit="skipped")
@@ -359,22 +471,39 @@ _PASSED = _needs_json(checks="success", fuzz="success", audit="skipped")
 
 @needs_jq
 @pytest.mark.parametrize(
-    ("needs", "issues", "calls"),
+    ("needs", "issues", "writes"),
     [
-        (_FAILED, [], ["label create scheduled-ci", "issue create --title"]),
-        (_FAILED, [_issue(5, "OPEN"), _issue(3, "CLOSED")], ["issue edit 5"]),
-        (_FAILED, [_issue(5, "CLOSED")], ["issue edit 5", "issue reopen 5"]),
-        (_PASSED, [_issue(5, "OPEN")], ["issue close 5"]),
+        (_FAILED, [], _OPEN_NEW),
+        (_FAILED, [_issue(5, "OPEN"), _issue(3, "CLOSED")], [_edit(5)]),
+        (_FAILED, [_issue(5, "CLOSED")], [_edit(5), _reopen(5)]),
+        (_FAILED, [_issue(5, "CLOSED"), _issue(3, "OPEN")], [_edit(3)]),
+        (_PASSED, [_issue(5, "OPEN")], _close(5)),
+        (_PASSED, [_issue(5, "CLOSED"), _issue(3, "OPEN")], _close(3)),
+        (_PASSED, [_issue(3, "OPEN"), _issue(5, "OPEN")], _close(5) + _close(3)),
         (_PASSED, [_issue(5, "CLOSED")], []),
         (_PASSED, [], []),
         # the other schedule's issue is not this one's
         (_PASSED, [_issue(5, "OPEN", "Scheduled CI is failing: weekly audit")], []),
+        # a re-run of a run older than the one an issue records changes nothing
+        (_PASSED, [_issue(5, "OPEN", run=43)], []),
+        (_FAILED, [_issue(5, "OPEN", run=43)], []),
+        (_FAILED, [_issue(5, "CLOSED", run=43)], []),
+        (_PASSED, [_issue(5, "CLOSED", run=43), _issue(3, "OPEN", run=41)], []),
+        # the recorded run itself (its re-run) and newer ones act
+        (_FAILED, [_issue(5, "OPEN", run=41)], [_edit(5)]),
+        (_PASSED, [_issue(5, "OPEN", run=42)], _close(5)),
     ],
 )
 def test_the_report_keeps_one_issue_per_schedule(
-    tmp_path: Path, needs: str, issues: list[dict[str, object]], calls: list[str]
+    tmp_path: Path, needs: str, issues: list[dict[str, object]], writes: list[list[str]]
 ) -> None:
-    assert _report(tmp_path, needs=needs, issues=issues, jobs="- fuzz grammar: failure") == calls
+    done, calls, bodies = _report(tmp_path, needs=needs, issues=issues)
+    assert done.returncode == 0, done.stdout + done.stderr
+    api = [_API] if needs == _FAILED and writes else []
+    assert calls == [_LIST, *api, *writes]
+    assert all(body.startswith("<!-- run:42 -->\n") for body in bodies), bodies
+    if needs == _PASSED:
+        assert all(body == "<!-- run:42 -->\nold text" for body in bodies), bodies
 
 
 @needs_jq
@@ -384,10 +513,53 @@ def test_the_report_keeps_one_issue_per_schedule(
 def test_the_report_names_the_failed_jobs_even_without_the_jobs_api(
     tmp_path: Path, jobs: str, named: str
 ) -> None:
-    _report(tmp_path, needs=_FAILED, issues=[], jobs=jobs)
-    body = (tmp_path / "calls.body").read_text()
-    assert named in body
-    assert "https://github.invalid/owner/repo/actions/runs/42" in body
+    done, _, bodies = _report(tmp_path, needs=_FAILED, jobs=jobs)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert named in bodies[0]
+    assert _RUN_URL in bodies[0]
+
+
+@needs_jq
+@pytest.mark.parametrize(
+    "needs", ["{}", "[]", _needs_json(checks="skipped", fuzz="skipped"), "  ", ""]
+)
+def test_a_run_in_which_nothing_succeeded_is_not_a_pass(tmp_path: Path, needs: str) -> None:
+    done, calls, _ = _report(tmp_path, needs=needs, issues=[_issue(5, "OPEN")])
+    assert done.returncode != 0, done.stdout
+    assert "report-schedule.sh: error:" in done.stderr
+    assert calls == []
+
+
+@needs_jq
+@pytest.mark.parametrize(
+    ("fail", "needs", "issues", "message"),
+    [
+        ("issue list", _FAILED, [], "cannot list the issues"),
+        ("label create", _FAILED, [], "cannot create the label"),
+        ("issue create", _FAILED, [], "cannot open the issue"),
+        ("issue edit 5", _FAILED, [_issue(5, "OPEN")], "cannot update issue #5"),
+        ("issue edit 5", _FAILED, [_issue(5, "CLOSED")], "cannot update issue #5"),
+        ("issue reopen", _FAILED, [_issue(5, "CLOSED")], "cannot reopen issue #5"),
+        ("issue edit 5", _PASSED, [_issue(5, "OPEN")], "cannot record this run on issue #5"),
+        ("issue close", _PASSED, [_issue(5, "OPEN")], "cannot close issue #5"),
+    ],
+)
+def test_a_failing_gh_call_says_what_failed_and_what_to_do(
+    tmp_path: Path, fail: str, needs: str, issues: list[dict[str, object]], message: str
+) -> None:
+    done, calls, _ = _report(tmp_path, needs=needs, issues=issues, fail=fail)
+    assert done.returncode != 0, done.stdout
+    assert message in done.stderr
+    assert f"re-run the 'report' job of {_RUN_URL}" in done.stderr
+    assert " ".join(calls[-1]).startswith(fail), calls  # nothing is attempted after it
+
+
+@needs_jq
+def test_an_owner_who_cannot_be_assigned_does_not_lose_the_issue(tmp_path: Path) -> None:
+    done, calls, _ = _report(tmp_path, needs=_FAILED, fail=f"issue edit {_NEW_URL}")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert calls[-3:] == _OPEN_NEW
+    assert "::warning::" in done.stdout
 
 
 # --- Pinned actions ------------------------------------------------------------------------------
@@ -413,3 +585,94 @@ def test_one_action_is_pinned_to_one_commit() -> None:
         action, _, pin = line.partition("@")
         pins.setdefault("/".join(action.split("/")[:2]), set()).add(pin)
     assert all(len(found) == 1 for found in pins.values()), pins
+
+
+# --- What actionlint cannot see of the pinned actions --------------------------------------------
+
+# The `with:` inputs the workflow may pass each action, and the outputs it may read from it.
+_ACTION_INPUTS: dict[str, set[str]] = {
+    "actions/checkout": set(),
+    "actions/setup-python": {"python-version", "cache", "cache-dependency-path"},
+    "actions/cache/restore": {"path", "key", "restore-keys"},
+    "actions/cache/save": {"path", "key"},
+    "actions/upload-artifact": {"name", "path", "if-no-files-found"},
+}
+_ACTION_OUTPUTS: dict[str, set[str]] = {
+    "actions/cache/restore": {"cache-hit", "cache-primary-key"},
+}
+
+
+def _strings(node: object) -> Iterator[str]:
+    if isinstance(node, dict):
+        for value in node.values():
+            yield from _strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _strings(value)
+    elif isinstance(node, str):
+        yield node
+
+
+def _written_outputs(run: str, tmp_path: Path) -> set[str]:
+    """The step outputs a ``run`` script writes: its own ``echo "name=..."`` lines, and what a CI
+    script it redirects to ``$GITHUB_OUTPUT`` prints (run here, with a stand-in for ``rpm``)."""
+    names = set(re.findall(r'echo "([\w-]+)=[^"]*" >> "\$GITHUB_OUTPUT"', run))
+    redirected = r'^\s*(tools/ci/[\w-]+\.sh)([^\n>]*)>> "\$GITHUB_OUTPUT"'
+    for script, arguments in re.findall(redirected, run, re.M):
+        rpm = tmp_path / "rpm"
+        rpm.write_text("#!/bin/sh\necho fake-1.0\n")
+        rpm.chmod(0o755)
+        done = subprocess.run(
+            [str(REPO / script), *arguments.split()],
+            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        names |= set(re.findall(r"^([\w-]+)=", done.stdout, re.M))
+    return names
+
+
+def _action_problems(workflow: dict[Any, Any], tmp_path: Path) -> list[str]:
+    problems: list[str] = []
+    for job_name, job in workflow["jobs"].items():
+        outputs: dict[str, set[str]] = {}
+        for step in job["steps"]:
+            if "uses" in step:
+                action = step["uses"].partition("@")[0]
+                if action not in _ACTION_INPUTS:
+                    problems.append(f"{job_name}: {action} is not in _ACTION_INPUTS")
+                for name in set(step.get("with", {})) - _ACTION_INPUTS.get(action, set()):
+                    problems.append(f"{job_name}: {action} has no input {name!r}")
+                written = _ACTION_OUTPUTS.get(action, set())
+            else:
+                written = _written_outputs(step["run"], tmp_path)
+            if "id" in step:
+                outputs[step["id"]] = written
+        for text in _strings(job):
+            for step_id, name in re.findall(r"\bsteps\.([\w-]+)\.outputs\.([\w-]+)", text):
+                if name not in outputs.get(step_id, set()):
+                    problems.append(f"{job_name}: no step {step_id!r} with an output {name!r}")
+    return problems
+
+
+def test_action_inputs_and_step_outputs_exist(tmp_path: Path) -> None:
+    assert _action_problems(_workflow(), tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("if-no-files-found: ignore", "if-no-file-found: ignore"),
+        ("steps.cache.outputs.cache-hit !=", "steps.cache.outputs.cache-hitt !="),
+        ("steps.setup.outputs.ready", "steps.setpu.outputs.ready"),
+        ("steps.pin.outputs.toolchain", "steps.pin.outputs.toolchan"),
+        ("cache-key.sh --toolchain >>", "cache-key.sh >>"),
+        ('echo "ready=true" >>', 'echo "redy=true" >>'),
+    ],
+)
+def test_the_action_check_catches_typos(tmp_path: Path, old: str, new: str) -> None:
+    text = WORKFLOW.read_text()
+    assert old in text
+    assert _action_problems(yaml.safe_load(text.replace(old, new)), tmp_path)
