@@ -4395,7 +4395,7 @@ row, used by the single process and by every worker), `[export]` in `config.py`,
 | `IB-SEQ-003` | `SEQ_STATE` | `ib seq show\|reset` cannot read or replace the stored counts (exit 1) | send/sequence |
 | `IB-SEQ-004` | `SEQ_LIVE` | **warning**: `sequence-live` was rebuilt (another boot or host, wrong size or version, a damaged slot, removed while in use): every stream carries on from its durable ceiling | send/sequence |
 | `IB-SEQ-005` | `SEQ_FULL` | 4096 streams already have stored counts: a new stream's packet is not sent (`sequence.full`) | send/sequence |
-| `IB-SEQ-006` | `SEQ_TAKE` | no count could be taken (a lock not had within 10 s, a worker that does not answer in that time, a write error, a stored count at its limit): nothing sent; never a fallback that could repeat a count | send/sequence |
+| `IB-SEQ-006` | `SEQ_TAKE` | no count could be taken (a lock not had within 10 s, or within the window of a series, a worker that does not answer in that time, a write error, a stored count at its limit): nothing sent; never a fallback that could repeat a count | send/sequence |
 | `IB-FLT-001` | `FLT_SYNTAX` | filter syntax error (column, excerpt) | 2f |
 | `IB-FLT-002` | `FLT_NAME` | unknown name in a filter, or a reserved name misused | 2f |
 | `IB-FLT-003` | `FLT_TYPE` | literal does not fit the name's type, or the filter can never match | 2f |
@@ -4477,11 +4477,14 @@ listed as deferred.
       node name is at most 32), one spelling per stream (`0x01890` is not `0x1890`).
     - *Live table* (`sequence-live`): 128-byte header (magic, version, slot count and size, boot id from
       `/proc/sys/kernel/random/boot_id`, host name, CRC-32) and 8192 slots of 88 bytes (key, next,
-      ceiling, CRC-32), open addressing; about 704 KiB, page cache only, never synced. A take is `flock`
+      ceiling, CRC-32), open addressing; about 704 KiB, in the page cache, synced by no take. A take is `flock`
       (non-blocking) on the table, `fstatat` (still the file this process opened, else reopen), and a
       `pread`/`pwrite` of one slot: exact counts in take order across processes, and a reset or seat by
       any process is seen by every process's next take. A process crash loses nothing (the page cache
-      outlives it).
+      outlives it). Only a reset, and a seat that lowers a ceiling, sync the table (`fdatasync` in the
+      worker, under the durable lock and after the live lock is released) before they return: the old
+      slot left on the disk would come back as a floor at the rebuild after a power loss (5056 after a
+      reset at 5000).
     - *Durable ceiling* (`sequence-state.json`, unchanged v1 format, "next" now meaning the ceiling):
       every count handed out is below it, and it is at most one step above the stream's next count. The
       step is 64 (`BLOCK`) for a single send and a responder; a series sizes it to its demand
@@ -4552,12 +4555,14 @@ listed as deferred.
       interpreter lock than without it), at the default 5 ms switch interval and at 0.2 ms alike.
       The loss measured came from the number of raises and of takes, so both are cut: a raise every
       2048 counts at the most, a take every 20 packets at 1 ms. Gated by `tests/bench/test_send_timing.py`
-      (serial CI step, `needs_a_quiet_host`): a burst of 20000 at 4 k a second or more with at most 12
+      (serial CI step, `needs_a_quiet_host`): a burst of 20000 at 6 k a second or more with at most 12
       raises, a serial 1 ms series skipping at most 6% of 3000 slots, and a 1 ms series beside a
       same-stream burst skipping at most 8% of 4000; each fails on a step of 64 and a take per packet
       (3.6 k a second and 472 raises; 6.8%; 8.2%).
     - *Limits.* 4096 streams in the durable file; another is refused (`IB-SEQ-005`, `sequence.full`),
-      never evicted. The live table has twice the slots; reset streams are dropped from it when it fills.
+      never evicted, also when a restored file of 4096 streams lacks one the live table has, or several new
+      streams are raised at once (the whole raise is refused, nothing written). The live table has twice
+      the slots; reset streams are dropped from it when it fills.
     - *Untrusted state.* `sequence-state.json`: `O_NOFOLLOW|O_NONBLOCK`, `fstat` (regular, ours, one link),
       at most 384 KiB, strict schema and JSON (no `NaN`), at most 4096 keys, each spelled exactly as
       `key_of` writes it (a key matching only the alphabet, such as `x` or `a/b/command/0x1890`, is no
@@ -4574,9 +4579,12 @@ listed as deferred.
       one link, exact size, header CRC, magic, version and boot; a slot with a bad CRC, a key that is no
       stream, nonzero padding, a ceiling at or above the bound or `next > ceiling` rebuilds the table
       (`IB-SEQ-004`, `sequence.rebuilt`), after its valid slots were read as a floor for the new file.
-      A planted symbolic link or directory makes the directory unusable (`IB-SEQ-002`), never followed.
+      A planted symbolic link or directory makes the directory unusable (`IB-SEQ-002`), never followed. A
+      file deleted between its open and its check (no link left) is opened again, up to 8 times, and is
+      then `IB-SEQ-006`, not memory counting.
       A same-user forger can still write plausible slots; the state directory is the user's own.
-      Corpus: `tests/corpus/malformed/seqstate-*.json`, `seqlive-*.bin`.
+      Corpus: `tests/corpus/malformed/seqstate-*.json`, `seqlive-*.bin`, and `seqfull-*.json` (valid alone,
+      refused beside a live table that has one stream more).
     - *Several hosts.* A table written on another host (an NFS-shared state directory) is rebuilt at every
       such switch: counts stay unique through the durable ceiling, with gaps of up to 64 and a warning each
       time. One state directory per host is the supported setup.
@@ -4591,7 +4599,9 @@ listed as deferred.
       creates or changes no file. `reset` drops the chosen streams from the durable file and the live
       table at once (a running `ib respond` sees it on its next reply), sends nothing, and ledgers
       `seq.reset` with what it removed and the next count each had. Bare `ib seq reset` is a usage error
-      (exit 2); an unknown node is `IB-CFG-004`; a MID is a number below 2^32 or a message name of the node;
+      (exit 2); a node that is neither configured nor in the stored counts is `IB-CFG-004` (one that left the
+      configuration is named as `show` lists it, its MIDs by number); `show` warns with the reason when a
+      listed node's definitions do not load and its counts are shown unreduced; a MID is a number below 2^32 or a message name of the node;
       nothing stored is not an error. A failure to read or replace the files is `IB-SEQ-003`.
     - *Ledger.* `sequence.extend` (per raised ceiling: stream, from, to, next; why: need, ahead or seat),
       `sequence.forget`, `sequence.reset` (invalid durable file), `sequence.rebuilt`,
@@ -4625,10 +4635,15 @@ listed as deferred.
       and 1956 starved). A series of 4096 packets a second or more has under a second of lead per step
       (a power loss may skip at most 4096 counts, which a longer step would raise). A series gets ready in two phases (`SeriesCounts.prime_open`,
       `prime_take`): right after the link opens it opens the store and raises the ceiling (for a start
-      more than 2 s away; a failure or a lock held past the time left is a ledgered warning, since it is
-      only an optimization, and the second phase retries), and `PRIME_TAKE_WITHIN_S` (2 s) before the start
+      more than 2 s away; a failure or a lock held past the time left is a warning, shown and ledgered,
+      that says the count is tried again before the start, never that nothing was sent, since the second
+      phase retries), and `PRIME_TAKE_WITHIN_S` (2 s) before the start
       it seats `--sequence` and reserves the first counts (a count taken hours ahead would be passed by
-      every send meanwhile); a failure then is the take's coded error, before anything is sent. So the
+      every send meanwhile); a failure then is the take's coded error, before anything is sent. That take
+      waits no longer than the window of the series leaves room for a packet (`SendPlan.last_start_ns`), so
+      a state locked past the window is `IB-SEQ-006` naming the lock, and the stream is not seated; a
+      window the link open closed is refused before any count is taken; and a window that closes after the
+      seat was taken is refused (`IB-CLI-001`) saying that `--sequence N` is set. So the
       durable sync of a seat is never in the last 20 ms before the first slot. `--sequence N` is the first packet's
       count; an unusable value is refused before the series starts. Counts are unique and persistent;
       cross-process wire order is guaranteed only within one process (as for serial): two processes' series
@@ -4660,6 +4675,32 @@ listed as deferred.
         - *`--sequence N` races a live sender.* The seat is written by the worker before the loop takes
           the lock, so another process can send N+1 before this process sends N. The next count after
           the seat is right in every process; only the wire order of that one packet is unspecified.
+        - *A worker that has the lock as the wait for it ends* still finishes: a series refused at that
+          moment can leave its stream seated, which only `ib seq show` tells. Fix: a
+          seat the caller confirms before the slot is written.
+        - *A damaged durable file, a table of an earlier boot, and a kill between the wipe of the table and
+          the durable write* lose what was salvaged: the next count was 0 after 500 sent, with
+          `IB-SEQ-001` shown. Fix: write the durable file before wiping the table.
+        - *A rebuild that knows more than 4096 streams* (a full durable file beside a stale table that has
+          others, or a damaged one) keeps the highest ceilings and drops the rest unsaid: a dropped stream
+          restarts at 0. Fix: name the dropped streams in the ledger and warn, or refuse to rebuild.
+        - *SIGKILL while a ceiling is raised* leaves a `.sequence-state.json.<hex>.tmp` file (at most
+          384 KiB) that nothing removes. Fix: remove old ones of ours under the durable lock.
+        - *A raise in the background that fails is tried again at every reservation.* A read-only directory
+          gave 101 essential `sequence.ahead_failed` records, and the user hears nothing until the ceiling
+          is reached (`IB-SEQ-006`). Fix: back off, ledger once per cause, warn once.
+        - *A flooded `ib respond` writes `sequence.extend` records at a rate the peer drives*, in the
+          essential tier, which has no cap (323 records, 65 KB, in 24 s): against that tier's rule. Fix: a
+          larger step for a responder under load, or coalesced records.
+        - *`respond.replies` names only the first and last count* of replies of all messages together, so
+          the count of one reply beyond the reply rate cannot be told. Fix: runs per message, as in
+          `tx.command.window`.
+        - *A single send with `--at` leaves late when the sequence state is locked at its start* (`--at +4s`
+          left 3.01 s late, exit 0; the line says how late), as after a slow link open. Fix: a bound on the
+          lateness of a single timed send, beyond which it is refused.
+        - *Not verified by a test or a review:* NFS, a full disk during a raise in a real run, a real power
+          loss (the tests put back old bytes or a new boot id, and check that the syncs are issued), and
+          sequence counts over a real serial line. Fix: a run on hardware for each.
         - A durable file restored from a backup while the table is gone (reboot, or after the table was
           wiped) cannot be recovered: its counts can repeat those sent since the backup, up to the
           backup's age. Nothing on disk records more.
@@ -5006,7 +5047,14 @@ its options:
      the last.
    - Ledger: the arguments once in `send.plan`; the first 600 packets each in a `tx.command`, then one
      `tx.command.window` per 10 s (as `respond.replies`), every failure in full; exact totals and the
-     first and last count in `send.outcome`.
+     first and last count in `send.outcome`. A window names every count it stands for, per result, as
+     runs of consecutive counts in the order used: `sent_seqs`, `skipped_seqs`, `unsent_seqs`, text such
+     as `1272-1291,1312-1331` (absent when there is none, or the header has no sequence field), beside
+     `first_seq` and `last_seq`. Counts of concurrent processes interleave, so the ends alone do not say
+     who sent the ones between. A run ends where another process took counts, at a reset or a wrap of the
+     field: one run per reservation at worst, 500 in 10 s at a 1 ms period. A record holds at most 512 runs
+     (`MAX_WINDOW_RUNS`, about 5 KB); a packet that would begin another closes the window early and
+     opens the next, so no count is lost and a contended burst writes a few records per 10 s.
    - Every packet takes its own count from the persistent counter (`send/sequence`, PR #40), when the
      builder encodes it (see "A series of sends" under the sequence counts): a seated first count
      (`--sequence N`) applies to packet 0 only (each later packet takes the next count) and is recorded in
