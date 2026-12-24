@@ -9,6 +9,7 @@ import asyncio
 import copy
 import pickle
 import socket
+import threading
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine
 from pathlib import Path
@@ -458,12 +459,14 @@ async def _take(capture: Any, count: int) -> AsyncIterator[Frame]:
 def test_a_slow_transport_open_is_bounded_and_close_does_not_wait_for_it(
     mock_config_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    release = threading.Event()
+
     async def main() -> tuple[float, str, str]:
         ground = _ground(mock_config_path, tmp_path)
         real = socket.getaddrinfo
 
         def slow(*args: Any, **kwargs: Any) -> Any:
-            time.sleep(3)  # a resolver that does not answer in time
+            release.wait(25)  # a resolver that does not answer in time
             return real(*args, **kwargs)
 
         monkeypatch.setattr(socket, "getaddrinfo", slow)
@@ -485,8 +488,11 @@ def test_a_slow_transport_open_is_bounded_and_close_does_not_wait_for_it(
             texts.append(outcome.summary)
         return took, texts[0], texts[1]
 
-    took, send_text, capture_text = _run(main())
-    assert took < 1.0
+    try:
+        took, send_text, capture_text = _run(main())
+    finally:
+        release.set()  # the abandoned resolver threads end
+    assert took < 10.0  # far short of the resolver's 25 s
     assert "closing" in send_text or "closed" in send_text
     assert "closed" in capture_text or "closing" in capture_text
 

@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,6 +24,7 @@ from ironbird.ledgergate import WaitBudget
 from ledgerutil import session_records
 from support.faultfs import Rule
 from test_pr10_ledger import Rig
+from virtualclock import virtual_clock
 
 TESTS = REPO / "tests"
 
@@ -32,16 +34,15 @@ TESTS = REPO / "tests"
 
 def test_a_signal_that_ended_one_wait_ends_the_ones_after_it() -> None:
     answers = iter([True])
-    budget = WaitBudget(5.0, abort=lambda: next(answers, False))
+    budget = WaitBudget(30.0, abort=lambda: next(answers, False))
     never = threading.Event()
-    start = time.monotonic()
     assert not budget.wait(never)  # the signal arrives during this wait
     hold = threading.Event()
     other = threading.Thread(target=hold.wait, daemon=True)
     other.start()
     assert not budget.wait(never) and not budget.join(other)
     hold.set()
-    assert time.monotonic() - start < 0.5 and budget.aborted
+    assert budget.left > 15.0 and budget.aborted  # none of them sat out the budget
     done = threading.Event()
     done.set()
     assert budget.wait(done)  # a job that has finished is still seen
@@ -49,35 +50,36 @@ def test_a_signal_that_ended_one_wait_ends_the_ones_after_it() -> None:
 
 def test_the_signal_poll_of_the_exit_keeps_answering_after_it_saw_the_signal() -> None:
     state = cli._STATE
-    budget = WaitBudget(5.0, abort=cli._signal_since(state.received))
+    budget = WaitBudget(30.0, abort=cli._signal_since(state.received))
     state.detach()  # the exit is under way: a signal is only recorded
     state._handle(int(signal.SIGTERM), None)
     never = threading.Event()
     assert not budget.wait(never)
-    start = time.monotonic()
     assert not budget.wait(never)
-    assert time.monotonic() - start < 0.2
+    assert budget.left > 15.0  # neither wait sat out the budget
     assert state.signum == signal.SIGTERM and state.unannounced() == signal.SIGTERM
 
 
 # -- B2: retention may not spend the ledger's share; gates have their own cap ----
 
 
-def test_a_waited_for_thread_leaves_the_named_share_of_the_budget() -> None:
+def test_a_waited_for_thread_leaves_the_named_share_of_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = virtual_clock(monkeypatch)
+    hung = SimpleNamespace(join=clock.hang, is_alive=lambda: True)
     budget = WaitBudget(1.0)
-    hold = threading.Event()
-    thread = threading.Thread(target=hold.wait, daemon=True)
-    thread.start()
-    assert not budget.join(thread, keep=0.6)
-    assert 0.55 <= budget.left <= 0.65
-    hold.set()
+    assert not budget.join(hung, keep=0.6)  # type: ignore[arg-type]
+    assert budget.left == pytest.approx(0.6, abs=0.001)
+    assert clock.now == pytest.approx(0.4, abs=0.001), clock.now  # and no wait beside the budget
 
 
 def test_a_hung_rate_limit_does_not_starve_the_exit_into_a_false_stall_alarm(
     tmp_path: Path,
 ) -> None:
     release = threading.Event()
-    rig = Rig(tmp_path, warn_gate=lambda _code: release.wait(10) or True)
+    # a budget far above the gate's cap (GATE_WAIT_S), so a slow disk does not spend it
+    rig = Rig(tmp_path, join_timeout_s=10.0, warn_gate=lambda _code: release.wait(30) or True)
     rig.ledger.begin_exit()
     rig.ledger.warn(Code.LED_RESERVE, "x", gated=True)
     rig.ledger.record("action", "last")
@@ -85,7 +87,7 @@ def test_a_hung_rate_limit_does_not_starve_the_exit_into_a_false_stall_alarm(
     report = rig.ledger.finish()
     elapsed = time.monotonic() - start
     release.set()
-    assert elapsed < 0.6, elapsed  # a tenth of 1.0 s for the gate, not all of it
+    assert elapsed < 5.0, elapsed  # the gate gets its capped share, not all 10 s
     assert not report.stalled and not report.notices and report.unwritten_records == 0
     assert rig.ledger.close().notices == ()
 

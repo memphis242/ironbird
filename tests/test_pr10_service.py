@@ -20,6 +20,7 @@ from conftest import REPO
 from ironbird.config import RetentionConfig, load_config
 from ironbird.errors import Code
 from ironbird.retnotices import FILE_NAME, Notices
+from recutil import wait_until
 from retutil import make_session
 from support.faultfs import FaultFs, Rule
 from test_retention_service import Rig
@@ -81,7 +82,7 @@ def test_a_short_commands_start_does_not_wait_for_the_notices_file(tmp_path: Pat
     rig = Rig(tmp_path, RetentionConfig(), long=False, notices=Notices(tmp_path / "st", fs=fs))
     start = time.monotonic()
     rig.retention.start()
-    assert time.monotonic() - start < 0.5
+    assert time.monotonic() - start < 10.0  # the hung open takes 30 s
     assert gate.entered.wait(5)  # the scan thread is the one stuck on it
     gate.gate.set()  # type: ignore[union-attr]
     rig.settle()
@@ -104,7 +105,7 @@ def test_a_long_sessions_poll_and_warnings_do_not_wait_for_the_notices_file(
     start = time.monotonic()
     rig.retention.poll()  # handles the scan: warns through the gate, which is stuck
     rig.ledger.tick()
-    assert time.monotonic() - start < 0.5
+    assert time.monotonic() - start < 10.0  # the hung open takes 30 s
     assert gate.entered.wait(5)
     gate.gate.set()  # type: ignore[union-attr]
     rig.ledger.close()
@@ -193,7 +194,7 @@ def test_ib_send_goes_out_at_once_when_the_notices_file_hangs(
 
 
 def test_a_hung_disk_at_exit_bounds_the_process_and_a_signal_ends_the_wait_early(
-    mock_config_path: Path, wire: Wire, _isolated_state: Path
+    mock_config_path: Path, wire: Wire, tmp_path: Path, _isolated_state: Path
 ) -> None:
     setup = (
         "fs = FaultFs()\n"
@@ -214,18 +215,40 @@ def test_a_hung_disk_at_exit_bounds_the_process_and_a_signal_ends_the_wait_early
     lines = [x for x in err.splitlines() if "IB-LED" in x]
     assert len(lines) == 1 and "not responding" in lines[0], err
 
+    # a budget the hang (the rule gives up after 30 s) does not reach: only the signal ends the
+    # wait early. The marker says the exit is armed: a signal from then on ends its waits.
+    armed = tmp_path / "armed"
+    setup = (
+        "import pathlib\n"
+        "from ironbird.ledger import Ledger\n"
+        "fs = FaultFs()\n"
+        "fs.block('fdatasync')\n"
+        "begin_exit = Ledger.begin_exit\n"
+        "def marked(self, *args, **kwargs):\n"
+        "    begin_exit(self, *args, **kwargs)\n"
+        f"    pathlib.Path({str(armed)!r}).touch()\n"
+        "Ledger.begin_exit = marked\n"
+        "options = {'fs': fs, 'join_timeout_s': 90.0}\n"
+    )
     interrupted = start_ib(mock_config_path, setup, _isolated_state, *SEND)
     try:
         assert wire.wait(20)
-        time.sleep(1.5)  # inside the exit wait now
-        interrupted_at = time.monotonic()
+        wait_until(
+            lambda: armed.exists() or interrupted.poll() is not None,
+            timeout=30,
+            what="the command to reach its exit",
+        )
         interrupted.send_signal(signal.SIGTERM)
-        _out, err = interrupted.communicate(timeout=40)
+        try:
+            _out, err = interrupted.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            pytest.fail("the signal did not end the wait: the command still runs 20 s after it")
     finally:
         if interrupted.poll() is None:
             interrupted.kill()
     assert interrupted.returncode == 128 + signal.SIGTERM, err
-    assert time.monotonic() - interrupted_at < 5, "the signal did not end the wait"
+    # the sync was still hung when the exit gave up on it, so the exit reported it
+    assert any("IB-LED" in x for x in err.splitlines()), err
 
 
 # -- who recovers: long sessions do, a short command only looks ----

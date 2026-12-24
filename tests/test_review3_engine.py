@@ -137,14 +137,31 @@ def test_slow_reader_receives_every_line_when_listen_ends_normally(
 def test_dropped_stdout_lines_get_one_coded_line_a_ledger_count_and_exit_4(
     mock_config_path: Path, tmp_path: Path, state_dir: Path
 ) -> None:
-    proc, errfile = start_blocked_listen(mock_config_path, tmp_path, "--timeout", "1")
+    count = 4000  # at over 200 bytes a line, more than the writer's queue and the pipe hold
+    errfile = tmp_path / "err.txt"
+    proc = subprocess.Popen(
+        cli_argv(
+            mock_config_path,
+            "listen",
+            "fc",
+            "--count",
+            str(count),
+            "--format",
+            "json",
+            "--timeout",
+            "120",
+        ),
+        stdout=subprocess.PIPE,  # unread until the run is over
+        stderr=errfile.open("w"),
+    )
     try:
-        # The run ends at the timeout; shutdown then waits for the reader of the full pipe.
-        wait_for_file_text(errfile, Code.OUT_WAITING.value, proc, timeout=20)
-        assert proc.poll() is None
+        wait_for_file_text(errfile, "listening", proc, timeout=60)
+        send_burst(mock_config_path, count)  # lossless: every packet becomes a line
+        # The run ends at the count; shutdown then waits for the reader of the full pipe.
+        wait_for_file_text(errfile, Code.OUT_WAITING.value, proc, timeout=60)
         assert proc.stdout is not None
-        proc.stdout.read()
-        proc.wait(timeout=15)
+        out = proc.stdout.read()
+        proc.wait(timeout=30)
     finally:
         kill_quietly(proc)
     err = errfile.read_text()
@@ -152,6 +169,7 @@ def test_dropped_stdout_lines_get_one_coded_line_a_ledger_count_and_exit_4(
     assert err.count(Code.OUT_LOST.value) == 1, err
     (lost,) = events_named(state_dir, Code.OUT_LOST.value)
     assert lost["stdout_lost"] > 0
+    assert out.count(b"\n") + lost["stdout_lost"] == count  # each line delivered or counted
 
 
 def test_signal_cuts_the_final_drain_short_and_counts_what_was_abandoned(
@@ -550,12 +568,11 @@ def test_tail_of_a_burst_is_scanned_once_after_the_traffic_stops(
 def test_proc_scan_without_the_kernel_counter_runs_off_the_loop_once_per_tick(
     run_session: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    probe = ScanProbe(delay=0.15)
+    probe = ScanProbe(delay=1.0)  # far above the largest gap allowed below
     monkeypatch.setattr(udp, "read_proc_drops", probe)
     monkeypatch.setattr(UdpTransport, "_tune_listener", lambda self, sock: None)
     monkeypatch.setattr("ironbird.session.TICK_S", 0.05)
     gaps: list[float] = []
-    scans: list[int] = []
     overlap: list[int] = []
 
     async def beat() -> None:
@@ -570,16 +587,18 @@ def test_proc_scan_without_the_kernel_counter_runs_off_the_loop_once_per_tick(
         listener = await ground.listen("fc")
         assert not transport_of(listener).overflow_counter_active
         heartbeat = asyncio.ensure_future(beat())
-        await asyncio.sleep(1.0)
+        async with asyncio.timeout(20):
+            while len(probe.threads) < 2:  # the second starts once the first is done
+                await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)  # the heartbeat records its last gap
         heartbeat.cancel()
-        scans.append(len(probe.threads))
         overlap.append(probe.max_running)  # the close-time scan may overlap a tick's
         await listener.close()
 
     run_session(scenario)
     assert all(t is not threading.main_thread() for t in probe.threads)
-    assert scans[0] >= 2 and overlap == [1]
-    assert max(gaps) < 0.1, f"the loop stalled for {max(gaps):.3f} s"
+    assert overlap == [1]
+    assert max(gaps) < 0.5, f"the loop stalled for {max(gaps):.3f} s"
 
 
 # -- 7: relative IRONBIRD_STATE_DIR --

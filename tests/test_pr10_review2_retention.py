@@ -30,6 +30,7 @@ from ironbird.retnotices import Notices
 from ironbird.retservice import Retention
 from retutil import DAY, lines_of, make_reserve, make_session, reserve_header, sid, stamp
 from support.faultfs import FakeClock, FaultFs, Rule
+from virtualclock import virtual_clock
 
 NOW = time.time()
 
@@ -224,6 +225,20 @@ def _long_rig(tmp_path: Path) -> tuple[Ledger, Retention, FaultFs, Path]:
     return ledger, retention, fs, state
 
 
+def _finish_on_virtual_clock(
+    retention: Retention, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``retention.finish()`` while its scan thread hangs, the waits timed by a virtual clock:
+    of the exit's 1.0 s it takes half, and it waits nowhere beside the budget."""
+    with monkeypatch.context() as patched:
+        clock = virtual_clock(patched)
+        patched.setattr(retention._thread, "join", clock.hang)
+        retention.finish()
+    assert clock.now == pytest.approx(0.5, abs=0.001), clock.now
+    budget = ledger.wait_budget
+    assert budget is not None and budget.left == pytest.approx(0.5, abs=0.001)
+
+
 def _final_records(state: Path) -> list[dict[str, Any]]:
     """The records of the ledger the rig writes (session ``aaaaaaaaaaaa``), all its files."""
     rows: list[dict[str, Any]] = []
@@ -234,7 +249,7 @@ def _final_records(state: Path) -> list[dict[str, Any]]:
 
 
 def test_a_scan_that_outlives_the_exit_wait_writes_its_own_recovered_record(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ledger, retention, fs, state = _long_rig(tmp_path)
     make_session(state, 1, age_days=3, now=NOW)
@@ -244,9 +259,7 @@ def test_a_scan_that_outlives_the_exit_wait_writes_its_own_recovered_record(
     ledger.record("action", "x")
     retention.start()
     assert gate.entered.wait(10)  # the scan thread is inside the copy
-    started = time.monotonic()
-    retention.finish()  # gives up after its share of the exit budget
-    assert time.monotonic() - started < 0.9
+    _finish_on_virtual_clock(retention, ledger, monkeypatch)  # gives up after its share
     ledger.finish()
     ledger.close()
     gate.gate.set()  # type: ignore[union-attr]
@@ -285,7 +298,9 @@ def test_the_rename_of_a_clean_reserve_says_it_is_stepping(state: Path) -> None:
     assert result.recoveries[0]["new"] is not None
 
 
-def test_a_rename_that_outlives_the_exit_wait_is_abandoned_and_said_so(tmp_path: Path) -> None:
+def test_a_rename_that_outlives_the_exit_wait_is_abandoned_and_said_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ledger, retention, fs, state = _long_rig(tmp_path)
     make_session(state, 1, age_days=3, now=NOW)
     _clean_reserve(state)
@@ -294,9 +309,7 @@ def test_a_rename_that_outlives_the_exit_wait_is_abandoned_and_said_so(tmp_path:
     ledger.record("action", "x")
     retention.start()
     assert gate.entered.wait(10)  # the scan thread is inside the commit of the reserve
-    started = time.monotonic()
-    retention.finish()  # waits its share of the exit budget for a step under way
-    assert time.monotonic() - started < 0.9
+    _finish_on_virtual_clock(retention, ledger, monkeypatch)  # waits its share for a step under way
     ledger.finish()
     ledger.close()
     gate.gate.set()  # type: ignore[union-attr]
@@ -324,7 +337,9 @@ def test_the_scan_thread_hands_its_record_over_as_each_step_ends(tmp_path: Path)
     ledger.close()
 
 
-def test_the_exit_leaves_the_ledger_its_share_of_the_budget(tmp_path: Path) -> None:
+def test_the_exit_leaves_the_ledger_its_share_of_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ledger, retention, fs, state = _long_rig(tmp_path)
     make_session(state, 1, age_days=3, now=NOW)
     damaged_reserve(state)
@@ -332,9 +347,7 @@ def test_the_exit_leaves_the_ledger_its_share_of_the_budget(tmp_path: Path) -> N
     ledger.begin_exit()
     retention.start()
     assert gate.entered.wait(10)
-    retention.finish()
-    budget = ledger.wait_budget
-    assert budget is not None and budget.left >= 0.45  # of 1.0 s: retention took at most half
+    _finish_on_virtual_clock(retention, ledger, monkeypatch)
     gate.gate.set()  # type: ignore[union-attr]
     report = ledger.finish()
     assert not report.stalled

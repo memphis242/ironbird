@@ -6,47 +6,71 @@ from __future__ import annotations
 
 import os
 import threading
-import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from ironbird import ledger as ledger_module
 from ironbird.cli import main as cli
 from ironbird.errors import Code
 from ironbird.ledger import ExitReport
-from ironbird.ledgergate import WaitBudget
+from ironbird.ledgergate import SLICE_S, WaitBudget
 from ironbird.notice import Level, Notice
 from test_pr10_ledger import Rig
+from virtualclock import virtual_clock
 
 # -- F1: a signal leaves the final ledger write a short floor ----
 
 
-def test_a_wait_after_the_signal_gets_only_its_floor() -> None:
+def test_a_wait_after_the_signal_gets_only_its_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = virtual_clock(monkeypatch)
     budget = WaitBudget(5.0, abort=lambda: True)
-    never = threading.Event()
-    assert not budget.wait(never)  # the signal ends this wait; the budget is aborted
-    started = time.monotonic()
-    assert not budget.wait(never)
-    assert time.monotonic() - started < 0.1  # no floor asked: no wait
-    started = time.monotonic()
-    assert not budget.wait(never, floor=0.2)
-    assert 0.15 < time.monotonic() - started < 0.6  # the floor, once
+    never = SimpleNamespace(wait=clock.hang)
+    assert not budget.wait(never)  # type: ignore[arg-type]  # the signal ends this wait
+    assert clock.now == pytest.approx(SLICE_S, abs=0.001)  # at the first slice
+    started = clock.now
+    assert not budget.wait(never)  # type: ignore[arg-type]
+    assert clock.now - started < 0.001  # no floor asked: no wait
+    started = clock.now
+    assert not budget.wait(never, floor=0.2)  # type: ignore[arg-type]
+    assert clock.now - started == pytest.approx(0.2, abs=0.001)  # the floor, once
 
 
-def test_a_floor_lets_a_job_that_ends_within_it_count_as_finished() -> None:
+def test_a_floor_lets_a_job_that_ends_within_it_count_as_finished(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = virtual_clock(monkeypatch)
     budget = WaitBudget(5.0, abort=lambda: True)
-    done = threading.Event()
-    threading.Timer(0.1, done.set).start()
-    assert budget.wait(done, floor=0.25)
+    # a job that ends 0.1 s in
+    job = SimpleNamespace(wait=lambda timeout: clock.hang(timeout) or clock.now >= 0.1)
+    assert budget.wait(job, floor=0.25)  # type: ignore[arg-type]
     assert budget.aborted
+    assert clock.now == pytest.approx(0.1, abs=0.001), clock.now  # and ends with the job
 
 
-def test_a_signal_during_the_final_write_still_lets_a_quick_disk_finish_it(tmp_path: Path) -> None:
-    rig = Rig(tmp_path)
-    rig.ledger.begin_exit(abort=lambda: True)
+def test_the_floor_is_counted_from_the_abort(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = virtual_clock(monkeypatch)
+    budget = WaitBudget(5.0, abort=lambda: clock.now >= 0.2)  # the signal arrives 0.2 s in
+    never = SimpleNamespace(wait=clock.hang)
+    assert not budget.wait(never, floor=0.2)  # type: ignore[arg-type]
+    assert clock.now == pytest.approx(0.4, abs=0.001), clock.now
+
+
+def test_a_signal_during_the_final_write_still_lets_a_quick_disk_finish_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a floor and a budget far above the disk's 0.1 s, so a slow host stays inside them
+    monkeypatch.setattr(ledger_module, "FINAL_WRITE_FLOOR_S", 10.0)
+    rig = Rig(tmp_path, join_timeout_s=30.0)
     rig.ledger.record("action", "last")
     gate = rig.fs.block("write")
-    threading.Timer(0.12, gate.gate.set).start()  # type: ignore[union-attr]
+
+    def signalled() -> bool:  # asked once the exit is waiting for the write
+        threading.Timer(0.1, gate.gate.set).start()  # type: ignore[union-attr]
+        return True
+
+    rig.ledger.begin_exit(abort=signalled)
     report = rig.ledger.finish()
     assert report.unwritten_records == 0 and not report.stalled, report
 
