@@ -111,6 +111,10 @@ GATE_SHARE: Final = 0.1  # ... and never more than this share of the exit budget
 MAX_REPLY_MESSAGES: Final = 64
 SERIES_FULL_RECORDS: Final = 600  # the first packets of a series each get a ``tx.command``
 SERIES_WINDOW_S: Final = 10.0  # the rest are counted into one record per window
+# The runs of consecutive counts one window record names, at most (about 5 KB of text). Beside
+# another sender of its stream a series breaks its run at each reservation: 500 in a window at a
+# period of 1 ms, 20 counts at a time.
+MAX_WINDOW_RUNS: Final = 512
 
 _RESERVED: Final = frozenset({"ts", "session", "n", "kind", "event"})
 _KINDS: Final = frozenset({"action", "command", "state", "packet", "event", "warning", "error"})
@@ -429,6 +433,34 @@ class _SeriesWindow:
     first_seq: int | None = None
     last_seq: int | None = None
     started: float = 0.0
+    counts: dict[str, _Runs] = field(default_factory=dict)  # by result
+    runs: int = 0  # in all of ``counts``
+
+
+class _Runs:
+    """Counts in the order they were used, as runs of consecutive ones."""
+
+    __slots__ = ("_done", "_first", "_last")
+
+    def __init__(self, count: int) -> None:
+        self._done: Final[list[str]] = []  # the runs before the current one, as text
+        self._first = self._last = count
+
+    def extend(self, count: int) -> bool:
+        """Add ``count`` to the current run if it is the next one."""
+        if count != self._last + 1:
+            return False
+        self._last = count
+        return True
+
+    def start(self, count: int) -> None:
+        """End the current run and begin one at ``count``."""
+        self._done.append(f"{self._first}-{self._last}")
+        self._first = self._last = count
+
+    def text(self) -> str:
+        """``1272-1291,1312-1331``: the first and last count of every run."""
+        return ",".join([*self._done, f"{self._first}-{self._last}"])
 
 
 class TxSeries:
@@ -440,7 +472,12 @@ class TxSeries:
     full ``tx.command`` record (a packet built and never sent says so: ``result`` "skipped" or
     "unsent", with the count it took); after them, packets are counted into one
     ``tx.command.window`` record per :data:`SERIES_WINDOW_S` (packets, bytes, results, first and
-    last time and sequence). A packet whose send failed always gets its own record.
+    last time and sequence, and every count used). A packet whose send failed always gets its own
+    record. The counts are text, one field per result (``sent_seqs``, ``skipped_seqs``,
+    ``unsent_seqs``), as runs of consecutive ones (``1272-1291,1312-1331``): other processes
+    count on the same stream, so the first and last count alone do not say who sent the ones
+    between. A window that would hold more than :data:`MAX_WINDOW_RUNS` runs is written early
+    and the next one begins, so no count is left out.
     :attr:`totals` is exact however the records were written; :meth:`close` writes the open
     window and must be called when the series ends."""
 
@@ -499,6 +536,17 @@ class TxSeries:
         if window.count and now - window.started >= self._window_s:
             self.close()
             window = self._window
+        if sequence is not None:
+            runs = window.counts.get(result)
+            if runs is None or not runs.extend(sequence):
+                if window.runs >= MAX_WINDOW_RUNS:
+                    self.close()
+                    window, runs = self._window, None
+                window.runs += 1
+                if runs is None:
+                    window.counts[result] = _Runs(sequence)
+                else:
+                    runs.start(sequence)
         stamp = time.time_ns() if at_ns is None else at_ns
         if not window.count:
             window.started = now
@@ -515,6 +563,7 @@ class TxSeries:
         window, self._window = self._window, _SeriesWindow()
         if not window.count:
             return
+        assert window.runs <= MAX_WINDOW_RUNS and window.counts.keys() <= window.by_result.keys()
         sent = window.by_result.get("sent", 0)
         self._ledger.record_tx(
             "tx.command.window",
@@ -529,6 +578,7 @@ class TxSeries:
             last_ns=window.last_ns,
             first_seq=window.first_seq,
             last_seq=window.last_seq,
+            **{f"{result}_seqs": runs.text() for result, runs in window.counts.items()},
         )
 
 
