@@ -435,13 +435,14 @@ def test_ib_record_does_not_claim_the_capture_continues(tmp_path: Path) -> None:
 def test_close_waits_for_a_writer_that_is_still_making_progress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(writer_mod, "CLOSE_STALL_S", 0.4)
+    stall_s = 2.0  # far above one write's time on a slow host, well under the backlog's
+    monkeypatch.setattr(writer_mod, "CLOSE_STALL_S", stall_s)
     path = tmp_path / "a.ibrec"
     notices: list[tuple[Code, Level]] = []
 
     def slow_write(fd: int, data: memoryview) -> int:
         time.sleep(0.05)
-        return os.write(fd, data[:8192])
+        return os.write(fd, data[:4096])  # 256 KiB of backlog: 64 writes, 3.2 s or more
 
     async def scenario() -> tuple[writer_mod.RecorderStats, int, float]:
         recorder = Recorder.open(
@@ -462,7 +463,7 @@ def test_close_waits_for_a_writer_that_is_still_making_progress(
         return stats, offered, time.monotonic() - start
 
     stats, offered, took = asyncio.run(scenario())
-    assert took > 0.8, "the backlog was meant to outlast the stall limit"
+    assert took > stall_s, "the backlog was meant to outlast the stall limit"
     report = rec_inspect.scan(path)
     assert report.status == "closed" and report.trailer is not None
     assert stats.overrun_frames > 0

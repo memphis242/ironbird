@@ -37,6 +37,7 @@ from ironbird.ledger import Ledger, default_state_dir
 from ironbird.session import Session
 from ironbird.transport import udp
 from ironbird.transport.udp import UdpTransport
+from serialutil import wait_for
 
 EXIT_TIMEOUT = 3
 
@@ -669,9 +670,16 @@ def test_overflow_counter_rides_on_the_next_received_datagram() -> None:
         raw = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         for _ in range(20_000):
             raw.sendto(bytes(1000), ("127.0.0.1", port))
-        await asyncio.sleep(0.4)  # the loop reads the buffer; each datagram carries the counter
-        raw.sendto(b"tail", ("127.0.0.1", port))
-        await asyncio.sleep(0.2)
+        # Only a datagram queued after the drops carries their count, and one sent while the
+        # buffer is still full is dropped too: send until the count has arrived.
+        deadline = time.monotonic() + 15
+        while (
+            transport.overflow_counter_active
+            and not transport.kernel_dropped
+            and time.monotonic() < deadline
+        ):
+            raw.sendto(b"tail", ("127.0.0.1", port))
+            await asyncio.sleep(0.02)
         raw.close()
         active, dropped = transport.overflow_counter_active, transport.kernel_dropped
         await transport.close()
@@ -696,7 +704,10 @@ def test_session_reports_and_ledgers_kernel_drops(
         for _i in range(20_000):
             raw.sendto(bytes(1000), addr)
         raw.close()
-        await asyncio.sleep(0.6)
+        await wait_for(
+            lambda: any(Code.TX_OVERRUN.value in n and "kernel" in n for n in gnotes),
+            "the kernel drop notice",
+        )
         await listener.close()
         assert any(Code.TX_OVERRUN.value in n and "kernel" in n for n in gnotes), gnotes
 
