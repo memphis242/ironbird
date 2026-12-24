@@ -4485,14 +4485,18 @@ What runs when (the comment at the top of `.github/workflows/ci.yml` gives the r
 | nightly cron | full set, `fuzz`, `report` |
 | weekly cron | `audit`, `el8-audit`, `report` |
 
-- **`gate`** needs the whole full set and fails unless every job in it succeeded (a skipped job counts
-  as a failure). It is the one check for branch protection to require: its name does not change with
-  the jobs or the matrices. A draft or manual run reports it under another name, so neither can
-  satisfy the requirement.
+- **`gate`** needs the whole full set and fails unless every job in it succeeded. A skipped job counts
+  as a failure, except on a draft, where the gate accepts the jobs a draft skips. It is the one check
+  for branch protection to require: its name does not change with the jobs or the matrices. A draft or
+  manual run reports it under another name, so neither can satisfy the requirement.
 - **`report`** (`tools/ci/report-schedule.sh`) keeps one issue per schedule, labelled `scheduled-ci`
-  and assigned to the repository owner: the first failure opens (or reopens) it, later ones rewrite its
-  text without notifying, the next pass closes it. It cannot see a schedule that never ran: GitHub
-  disables the crons of a public repository after 60 days without activity (it emails first).
+  and assigned to the repository owner (an owner who cannot be assigned, such as an organisation, gets
+  a warning in the run): the first failure opens (or reopens) it, later ones rewrite its text without
+  notifying, the next pass closes it. A pass needs at least one job that succeeded, and a re-run of a
+  run older than the last one recorded in the issue changes nothing. It runs after failed, timed-out
+  and cancelled jobs, so a scheduled run cancelled by hand is reported too. It cannot see a schedule
+  that never ran: GitHub disables the crons of a public repository after 60 days without activity (it
+  emails first).
 - A new push to a PR cancels that PR's running pipeline; no other run is ever cancelled.
 - **No path filters**, on purpose: `README.md` is package metadata and `examples/` is test input, so a
   "docs only" rule could let a real change past the gate, and a filtered-out workflow never reports
@@ -4516,6 +4520,18 @@ check over scripts and workflow `run` blocks). Deferred, not done:
 - **`--ulimit nofile=1024:524288` is unverified in Actions**: the full non-cFS suite passes
   under a 1024 soft limit locally, but no container runtime was available to run the EL8 jobs
   or the real-cFS tests with it.
+- **No security alerts for the pinned actions.** Dependabot alerts only for actions referenced by a
+  semantic version, so a vulnerable SHA-pinned action is fixed only by the monthly grouped PR, once
+  the fixed release is past its 14-day cooldown.
+- **`actionlint-py` depends on things `constraints-dev.txt` does not pin.** It installs from an sdist,
+  whose build dependencies the constraints do not cover, and which downloads the actionlint binary from
+  GitHub releases (version-pinned and checksum-verified). An outage there fails `checks`, and with it
+  `gate`.
+- **Retargeting a PR to another base does not re-run CI.** `edited` is deliberately not in `types`,
+  since it also fires on title and description edits, so branch protection should also require
+  branches to be up to date.
+- **`main` has no branch protection yet.** `gate` enforces nothing until it is made a required check,
+  and a merge queue would need a `merge_group` trigger.
 
 ### Decisions
 
@@ -4844,8 +4860,11 @@ CI gates beyond ruff, pyright and the tests (`.github/workflows/ci.yml`):
 - **dependency audit** (weekly cron, `audit` and `el8-audit` jobs, `tools/ci/audit-deps.sh`): pip-audit on
   the pinned dev set and on the runtime set floating inside the `pyproject.toml` ranges. Accepted
   advisories live in `tools/ci/audit-ignore.txt`, each with a reason.
-- **actionlint** (`checks` job, the `workflow` extra): expressions, job references and action inputs of
-  the workflow, and shellcheck over its `run` blocks.
+- **actionlint** (`checks` job, the `workflow` extra): expressions and job references of the workflow,
+  and shellcheck (the step fails without it) over the `run` blocks whose shell is bash or sh. It does
+  not check the inputs or outputs of the SHA-pinned actions (it knows an action by its exact
+  `owner/repo@ref`), nor the steps under the EL8 jobs' `setpriv` shell;
+  `tests/test_ci_schedules.py` pins action inputs and step outputs.
 - Which event runs which job, the `gate` check and the report on failed scheduled runs: "CI notes (EL8
   jobs) and deferrals" above.
 

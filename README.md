@@ -911,8 +911,11 @@ run everything on a branch without a PR (`-f fuzz=true` adds the nightly fuzzing
 gh workflow run ci --ref my/branch
 ```
 
-A failing nightly or weekly run opens an issue labelled `scheduled-ci`, which the next passing run closes.
-`actionlint` (`pip install -c constraints-dev.txt '.[workflow]'`) checks an edit to the workflow.
+A failing (or cancelled) nightly or weekly run opens an issue labelled `scheduled-ci`, which the next
+passing run closes. `actionlint` (`pip install -c constraints-dev.txt '.[workflow]'`) checks the
+workflow's expressions and job references and, with `shellcheck` on PATH, its `bash` `run` blocks. It
+does not check the EL8 steps under the `setpriv` shell or the inputs of the SHA-pinned actions;
+`tests/test_ci_schedules.py` covers the inputs.
 
 Real-cFS acceptance tests (opt-in, serial, need `tools/cfs/build.sh` first):
 
