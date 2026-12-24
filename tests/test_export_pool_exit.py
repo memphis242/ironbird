@@ -31,7 +31,12 @@ CLOSE_ROWS = (
 )  # fmt: skip
 FULL_BYTES = (2_000, 40_000, 200_000, 700_000, 1_500_000, 3_000_000, 5_000_000, 7_500_000)
 CLI_STOPS = (2_000, 700_000, 3_000_000, 7_500_000)
-PROMPT_S = 15.0  # a hung export is killed at TIMEOUT_S; an export that ends takes a few seconds
+PAST_END = 1 << 40  # a stop the output never reaches: the whole export runs
+#: A stopped export does at most the work of a whole one, so each test times a whole one through
+#: the same path and lets a stopped one take that long plus this much. It covers the variation
+#: between two runs on a busy machine and the ending of the workers, and is less than the pool's
+#: ``STOP_WAIT_S``. A hung export is killed at TIMEOUT_S.
+SLACK_S = 4.0
 TIMEOUT_S = 60.0
 TABLE = '[export]\npool_min_bytes = 0\nrange_bytes = "1MiB"\n'
 
@@ -112,13 +117,15 @@ def test_a_pooled_export_stopped_part_way_leaves_the_interpreter_free_to_exit(
     recording: Path, mode: str
 ) -> None:
     """The output closes, or a write fails (``IB-EXP-001``), while the workers are sending: the
-    process ends within seconds with what one process ends with, whatever the point."""
+    process ends promptly with what one process ends with, whatever the point."""
     expected = child(recording, 1, mode, 1000)[:2]
     assert expected == ((0, "ok") if mode == "close" else (1, "IB-EXP-001")), expected
+    status, said, whole = child(recording, 4, mode, PAST_END)
+    assert (status, said) == (0, "ok"), (status, said)
     for stop in CLOSE_ROWS if mode == "close" else FULL_BYTES:
         status, said, took = child(recording, 4, mode, stop)
         assert (status, said) == expected, (stop, status, said)
-        assert took < PROMPT_S, (stop, took)
+        assert took < whole + SLACK_S, (stop, took, whole)
 
 
 @pytest.fixture(scope="module")
@@ -167,10 +174,12 @@ def test_an_output_that_closes_part_way_ends_the_export_promptly_with_the_status
 
     expected, _ = piped("1", 100)
     assert expected == "rc=0"
+    got, whole = piped("4", PAST_END)
+    assert got == expected
     for size in CLI_STOPS:
         got, took = piped("4", size)
         assert got == expected, size
-        assert took < PROMPT_S, (size, took)
+        assert took < whole + SLACK_S, (size, took, whole)
 
 
 def test_a_write_that_fails_part_way_ends_the_export_promptly_with_the_status_of_one_process(
@@ -200,12 +209,15 @@ def test_a_write_that_fails_part_way_ends_the_export_promptly_with_the_status_of
             ],
             (directory, env, config),
         )
-        assert not out.exists() and not list(directory.glob(".out-*"))  # nothing is left behind
+        # only a whole export leaves an output; a failed one leaves nothing behind
+        assert out.exists() == (done.returncode == 0) and not list(directory.glob(".out-*"))
         return done.returncode, done.stderr, took
 
     status, message, _ = failing("1", 1 << 20)
     assert status == 1 and "IB-EXP-001" in message, message
+    got, message, whole = failing("4", PAST_END)
+    assert got == 0, message
     for limit in CLI_STOPS:
         got, message, took = failing("4", limit)
         assert (got, "IB-EXP-001" in message) == (status, True), (limit, message)
-        assert took < PROMPT_S, (limit, took)
+        assert took < whole + SLACK_S, (limit, took, whole)
