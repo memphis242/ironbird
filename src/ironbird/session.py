@@ -66,7 +66,13 @@ from ironbird.ledger import Ledger, TxSeries
 from ironbird.ledgertiers import Tier
 from ironbird.notice import Level, Notice, level_of
 from ironbird.sanitize import HEX_PREVIEW_BYTES, clean, hex_preview
-from ironbird.seqstate import Lease, NodeSequences, SequenceStore, SeriesCounts
+from ironbird.seqstate import (
+    Lease,
+    NodeSequences,
+    SequenceStore,
+    SequenceTakeError,
+    SeriesCounts,
+)
 from ironbird.transport import LinkEnd, TransportClosed
 
 TICK_S: Final = 1.0
@@ -1243,8 +1249,8 @@ class Session:
                 await sequences.preraise(
                     "telemetry", {codec.model.by_name[rule.reply].mid for rule in rules.values()}
                 )
-            except IronbirdError as exc:  # the replies that need a count report their own
-                self.report(exc)
+            except SequenceTakeError as exc:  # a reply that gets no count reports its own error
+                self.report(exc.retried("each reply takes its count as it is sent"))
         capture = await self.capture([route], consumer=RESPONDER)
         self.ledger.record(
             "action",

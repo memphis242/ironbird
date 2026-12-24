@@ -45,6 +45,7 @@ from ironbird.seqstate import (
     LIVE_BYTES,
     LIVE_NAME,
     LOCK_NAME,
+    LOCK_WAIT_S,
     MAX_BATCH,
     MAX_BYTES,
     MAX_KEY_LEN,
@@ -962,6 +963,8 @@ def test_send_sequence_sets_one_packet_and_counts_on_from_it(
     assert _seq(_ib(mock_config_path, "send", "fc", "MOCK_NOOP", "--sequence", "0x3fff")) == 16383
     assert _seq(_ib(mock_config_path, "send", "fc", "MOCK_NOOP")) == 0  # wrapped at 14 bits
     assert sorted(_tx_sequences(tmp_path / "state")) == [0, 100, 101, 16383]
+    asked = [e.get("sequence_set") for e in _events(tmp_path / "state", "send.request")]
+    assert sorted(asked, key=str) == [100, 16383, None, None]  # who set a count is on record
 
 
 @pytest.mark.parametrize("value", ["16384", "-1", "abc", "1.5", "\N{ARABIC-INDIC DIGIT ONE}"])
@@ -1184,6 +1187,39 @@ def test_seq_show_gives_the_value_the_next_packet_carries(
     assert row[-1] == "0"
     verbose = _ib(mock_config_path, "seq", "show", "fc", "-v").stdout.splitlines()[1].split()
     assert "16384" in verbose  # the unreduced count, for whoever needs it
+
+
+def test_seq_reaches_the_counts_of_a_node_no_longer_configured(
+    mock_config_path: Path, tmp_path: Path
+) -> None:
+    """The remedy for a full table (IB-SEQ-005) is to reset the streams no longer used: those of
+    a node that has left the configuration were out of reach but for --all."""
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700, exist_ok=True)
+    (state / STATE_NAME).write_bytes(render_state({"old/command/0x1890": 9, KEY: 64}))
+    shown = _ib(mock_config_path, "seq", "show", "old")
+    assert shown.returncode == 0 and len(shown.stdout.splitlines()) == 2, shown.stderr
+    assert _ib(mock_config_path, "seq", "reset", "old", "0x1890").returncode == 0
+    assert _marks(state) == {KEY: 64}
+    assert _ib(mock_config_path, "seq", "reset", "old").returncode == 2  # nothing of it is left
+
+
+def test_seq_show_says_why_a_count_is_not_reduced_to_its_field(
+    mock_config_path: Path, tmp_path: Path
+) -> None:
+    broken = tmp_path / "broken.json"
+    broken.write_text("{")
+    text = mock_config_path.read_text().replace(f"{EXAMPLES}/ccdd/mock.json", str(broken))
+    mock_config_path.write_text(text)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700, exist_ok=True)
+    (state / STATE_NAME).write_bytes(render_state({"old/command/0x1890": 9}))
+    unrelated = _ib(mock_config_path, "seq", "show")
+    assert unrelated.returncode == 0 and "IB-CCD-" not in unrelated.stderr
+    (state / STATE_NAME).write_bytes(render_state({KEY: 64}))
+    done = _ib(mock_config_path, "seq", "show")
+    assert done.returncode == 0 and " 64 " in done.stdout
+    assert "IB-CCD-" in done.stderr
 
 
 def test_seq_show_leaves_an_invalid_state_file_untouched(
@@ -2311,10 +2347,12 @@ def test_closing_after_a_signal_does_not_wait_for_a_raise_stuck_on_a_lock(tmp_pa
 
 
 def test_a_session_cancelled_by_a_signal_closes_without_waiting_for_a_stuck_raise(
-    tmp_path: Path, mock_config_path: Path
+    tmp_path: Path, mock_config_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """S3 (round 3), through the session: cancelling the task that runs the command (what the
-    CLI's signal handler does) must reach the store as a cancelled close."""
+    CLI's signal handler does) must reach the store as a cancelled close. A close that is not
+    cancelled waits here for as long as the lock is held, far beyond the bound below."""
+    monkeypatch.setattr(seqstate, "CLOSE_WAIT_S", 60.0)
     config = load_config(mock_config_path)
     ledger = Ledger(tmp_path / "ledger", session_id="s3-session")
     session = Session(config, role="ground", ledger=ledger, notify=lambda _n: None)
@@ -2355,7 +2393,7 @@ def test_a_session_cancelled_by_a_signal_closes_without_waiting_for_a_stuck_rais
     finally:
         for fd in holders:
             os.close(fd)
-    assert elapsed < 2.0, elapsed
+    assert elapsed < LOCK_WAIT_S / 2, elapsed
 
 
 def test_a_tamper_the_header_cannot_hold_is_refused_when_the_command_is_prepared() -> None:
@@ -2368,3 +2406,229 @@ def test_a_tamper_the_header_cannot_hold_is_refused_when_the_command_is_prepared
     assert codec.encode_command("MOCK_NOOP").sequence == 0  # nothing was counted
     prepared = codec.prepare_command("MOCK_NOOP", tamper={"length": 3})  # within range
     assert codec.frame(prepared, 5).sequence == 5
+
+
+# -- the final review of PR 40 ---------------------------------------------------------------
+
+
+def _held(path: Path) -> bool:
+    """Whether some other descriptor holds the lock of ``path`` right now."""
+    fd = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def _synced_live_tables(directory: Path) -> tuple[FaultFs, list[tuple[bool, bool, bytes]]]:
+    """A file system that notes every sync of the live table: whether the live and the durable
+    lock were held at that moment, and what the table held."""
+    fs = FaultFs()
+    seen: list[tuple[bool, bool, bytes]] = []
+    live = directory / LIVE_NAME
+
+    def sync(fd: int) -> None:
+        if live.exists() and os.fstat(fd).st_ino == live.stat().st_ino:
+            seen.append((_held(live), _held(directory / LOCK_NAME), live.read_bytes()))
+        os.fdatasync(fd)
+
+    fs.override("fdatasync", sync)
+    return fs, seen
+
+
+def test_a_reset_and_a_lowering_seat_sync_the_live_table_and_a_take_never_does(
+    tmp_path: Path,
+) -> None:
+    """A power loss after `ib seq reset` or a backward `--sequence` left the old slot on the disk,
+    whose ceiling the rebuild at the next boot takes as a floor: 5056 after a reset at 5000.
+
+    What a disk keeps at a power loss cannot be shown here. This shows that the lowered slot is
+    in the table when it is synced, that the sync is done before the call returns, under the
+    durable lock and not under the live lock, and that no take, raise or forward seat syncs the
+    table."""
+    fs, synced = _synced_live_tables(tmp_path)
+
+    def lowered(ceiling: int) -> None:
+        (live_held, durable_held, table) = synced.pop()
+        assert not synced and durable_held and not live_held
+        assert seqstate._scan_slots(table[seqstate.HEAD_BYTES :]).get(KEY, 0) == ceiling
+
+    async def scenario() -> None:
+        store = _store(tmp_path, fs=fs)
+        await _takes(store, 5 * BLOCK)
+        assert synced == []
+        await store.forget("fc")
+        lowered(0)
+        await _takes(store, 3 * BLOCK)
+        assert synced == []
+        assert await store.take(KEY, seat=0) == 0
+        lowered(1 + BLOCK)
+        assert await store.take(KEY, seat=10_000) == 10_000  # raised: an old slot is no floor
+        assert await _takes(store, 2 * BLOCK) == list(range(10_001, 10_001 + 2 * BLOCK))
+        assert synced == []
+        await store.forget()
+        lowered(0)
+        await store.aclose()
+
+    _run(scenario())
+
+
+def test_a_live_table_that_cannot_be_synced_fails_the_reset(tmp_path: Path) -> None:
+    fs = FaultFs()
+
+    async def scenario() -> None:
+        store = _store(tmp_path, fs=fs)
+        await _takes(store, 3)
+        live = (tmp_path / LIVE_NAME).stat().st_ino
+        fs.fail("fdatasync", errno.EIO, when=lambda fd: os.fstat(fd).st_ino == live)
+        with pytest.raises(IronbirdError) as info:
+            await store.forget("fc")
+        assert info.value.code is Code.SEQ_STATE
+        await store.aclose()
+
+    _run(scenario())
+
+
+def test_a_reset_of_one_node_keeps_what_only_a_stale_table_knew_of_the_others(
+    tmp_path: Path,
+) -> None:
+    """After a reboot with the durable file gone, the stale table is the only record of what was
+    sent: a reset that matches nothing in it must not wipe it unread."""
+
+    async def scenario() -> int:
+        before = _store(tmp_path)
+        used = await _takes(before, 10)
+        await before.aclose()
+        (tmp_path / STATE_NAME).unlink()
+        after = _store(tmp_path, boot=OTHER_BOOT)
+        assert await after.forget("ground") == []
+        nxt = (await _takes(after, 1))[0]
+        await after.aclose()
+        return nxt - max(used)
+
+    assert _run(scenario()) >= 1
+
+
+def test_a_full_state_file_that_lacks_a_live_stream_is_a_coded_refusal(tmp_path: Path) -> None:
+    """A valid file of 4096 streams (restored from a backup) with this stream below its live slot
+    and one live stream missing: the merge made 4097 (an assertion, and under `python -O` a file
+    the parser refuses). Nothing is dropped, and a reset of a stream makes room."""
+    reports = _Reports()
+    planted = (CORPUS / "seqfull-lacks-a-live-stream.json").read_bytes()
+    marks = parse_state(planted)
+    assert marks is not None and len(marks) == MAX_STREAMS
+    assert marks[KEY] == BLOCK and Y_KEY not in marks
+
+    async def scenario() -> None:
+        store = _store(tmp_path, reports)
+        await _takes(store, 1, Y_KEY)
+        await _takes(store, 2 * BLOCK)  # to its ceiling: the next take raises it
+        (tmp_path / STATE_NAME).write_bytes(planted)
+        for _ in range(2):
+            with pytest.raises(IronbirdError) as info:
+                await store.lease(KEY)
+            assert info.value.code is Code.SEQ_FULL
+        assert (tmp_path / STATE_NAME).read_bytes() == planted
+        assert len(await store.forget("n", 0)) == 1
+        assert await _takes(store, 1) == [2 * BLOCK]
+        await store.aclose()
+
+    _run(scenario())
+    kept = _marks(tmp_path)
+    assert len(kept) == MAX_STREAMS and kept[Y_KEY] == BLOCK
+    assert reports.named("sequence.full")
+
+
+def test_several_new_streams_in_one_raise_do_not_overfill_the_state_file(tmp_path: Path) -> None:
+    """A responder raises all its replies' streams at once: each new one alone would fit."""
+    full = {key_of("n", "command", i): 7 for i in range(MAX_STREAMS - 1)}
+    (tmp_path / STATE_NAME).write_bytes(render_state(full))
+
+    async def scenario() -> None:
+        store = _store(tmp_path)
+        with pytest.raises(IronbirdError) as info:
+            await store.preraise([KEY, Y_KEY])
+        assert info.value.code is Code.SEQ_FULL
+        assert await _takes(store, 1) == [0]  # the one there is room for
+        await store.aclose()
+
+    _run(scenario())
+    assert len(_marks(tmp_path)) == MAX_STREAMS
+
+
+@pytest.mark.parametrize("name", [LIVE_NAME, LOCK_NAME])
+def test_a_state_file_deleted_as_it_is_opened_is_opened_again(tmp_path: Path, name: str) -> None:
+    """A file unlinked between its open and its check has no link left. It was taken for a file
+    that is not ours, and the new process counted in memory, repeating counts."""
+    fs = FaultFs()
+    deleted = 0
+
+    def open_at(dir_fd: int, wanted: str, flags: int, mode: int = 0o600) -> int:
+        nonlocal deleted
+        fd = fs.real.open_at(dir_fd, wanted, flags, mode)
+        if wanted == name and deleted < 2:
+            deleted += 1
+            os.unlink(wanted, dir_fd=dir_fd)
+        return fd
+
+    fs.override("open_at", open_at)
+    reports = _Reports()
+
+    async def scenario() -> None:
+        store = _store(tmp_path, reports, fs=fs)
+        assert await _takes(store, 3) == [0, 1, 2]
+        assert store.persistent
+        await store.aclose()
+
+    _run(scenario())
+    assert deleted == 2 and Code.SEQ_UNSAVED not in reports.codes
+
+
+def test_a_first_phase_that_fails_does_not_say_that_nothing_was_sent(tmp_path: Path) -> None:
+    """The warning of the first phase said "nothing sent" and the series then sent: an operator
+    who believes it sends the command twice. Only the failure that ends the send may say it (an
+    assertion on wording, because the claim is the bug)."""
+
+    async def scenario() -> tuple[IronbirdError | None, IronbirdError]:
+        store = _store(tmp_path, wait=0.2)
+        await _takes(store, 1)
+        holder = os.open(tmp_path / LOCK_NAME, os.O_RDWR)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        await _takes(store, BLOCK - 1)
+        counts = _series(store, asyncio.Event())
+        try:
+            early = await counts.prime_open(30.0)
+            with pytest.raises(IronbirdError) as info:
+                await counts.prime_take()
+        finally:
+            os.close(holder)
+        await store.aclose()
+        return early, info.value
+
+    early, final = _run(scenario())
+    assert early is not None and early.code is final.code is Code.SEQ_TAKE
+    assert "nothing" not in early.summary and "again" in early.summary
+    assert "nothing sent" in final.summary
+
+
+def test_a_take_with_a_bound_of_its_own_gives_up_there_and_seats_nothing(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        store = _store(tmp_path, wait=30.0)
+        await _takes(store, 1)
+        holder = os.open(tmp_path / LOCK_NAME, os.O_RDWR)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        counts = _series(store, asyncio.Event(), seat=40)
+        started = time.monotonic()
+        try:
+            with pytest.raises(IronbirdError) as info:
+                await counts.prime_take(0.2)
+        finally:
+            os.close(holder)
+        assert info.value.code is Code.SEQ_TAKE and time.monotonic() - started < 15
+        assert await _takes(store, 1) == [1]
+        await store.aclose()
+
+    _run(scenario())

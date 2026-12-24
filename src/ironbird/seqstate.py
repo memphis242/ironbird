@@ -14,8 +14,10 @@ Two files in the state directory hold the counts.
   holds a stream's key, the next count to hand out and its *ceiling*. Every count is taken under
   ``flock`` on this file by reading and rewriting one slot, so counts are exact and in take order
   across processes, and ``ib seq reset`` or ``--sequence`` from any process is seen by the next
-  take of every process. The file is never synced: it lives in the page cache, which outlives
-  any process, so a process crash loses nothing. The header names the boot it was written in
+  take of every process. No take syncs the file: it lives in the page cache, which outlives
+  any process, so a process crash loses nothing. Only a reset or a seat that lowers a ceiling
+  syncs it, before the call returns: a higher ceiling left on the disk would come back as a
+  floor at the rebuild after a power loss. The header names the boot it was written in
   (``/proc/sys/kernel/random/boot_id``); a table from another boot, whose page cache a power loss
   may have dropped, is rebuilt from the durable ceilings.
 - :data:`STATE_NAME`, the *durable ceilings*: per stream, a count above every count ever handed
@@ -138,6 +140,7 @@ PRIME_TAKE_WITHIN_S: Final = 2.0  # a series takes its first counts this long be
 CLOSE_WAIT_S: Final = 0.25  # how long closing the store waits for a raise in the background
 LOCK_WAIT_S: Final = 10.0  # the bound on every wait for a lock of the state files
 CALL_GRACE_S: Final = 0.25  # how long past its own bound the loop waits for a worker's answer
+REOPEN_TRIES: Final = 8  # opens of a state file that is deleted as it is opened
 POLL_FAST_S: Final = 50e-6  # the helper thread's poll of a contended live lock, at first
 POLL_FAST_FOR_S: Final = 5e-3  # ...for this long, then slower
 POLL_MID_S: Final = 200e-6
@@ -632,11 +635,9 @@ class _Outcome:
     delivered: bool = False  # events and warnings have reached the ledger and the user
 
 
-def _check_ours(fs: FileSystem, fd: int, name: str) -> os.stat_result:
-    st = fs.fstat(fd)
+def _check_ours(st: os.stat_result, name: str) -> None:
     if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
         raise OSError(errno.EPERM, f"{name} is not a plain file of this user")
-    return st
 
 
 class _Files:
@@ -693,9 +694,8 @@ class _Files:
         fs.mkdir_p(self._cfg.directory)
         dir_fd = fs.open_dir(self._cfg.directory)
         try:
-            lock_fd = fs.open_at(dir_fd, LOCK_NAME, _OPEN_FLAGS, 0o600)
+            lock_fd, _ = self._open_ours(dir_fd, LOCK_NAME)
             try:
-                _check_ours(fs, lock_fd, LOCK_NAME)
                 self._flock(lock_fd, fcntl.LOCK_EX, LOCK_NAME)
                 self._durable_held = True
                 try:
@@ -707,21 +707,33 @@ class _Files:
         finally:
             close_quietly(fs, dir_fd)
 
-    def _open_live(self, dir_fd: int) -> tuple[int, os.stat_result]:
+    def _open_ours(self, dir_fd: int, name: str) -> tuple[int, os.stat_result]:
+        """``name`` open for reading and writing, created when missing, checked to be a plain
+        file of ours. One deleted between the open and the check (it has no link left) is not a
+        planted file: the name is opened again."""
         fs = self._cfg.fs
-        fd = fs.open_at(dir_fd, LIVE_NAME, _OPEN_FLAGS, 0o600)
-        try:
-            return fd, _check_ours(fs, fd, LIVE_NAME)
-        except BaseException:
+        for _ in range(REOPEN_TRIES):
+            fd = fs.open_at(dir_fd, name, _OPEN_FLAGS, 0o600)
+            try:
+                st = fs.fstat(fd)
+                if st.st_nlink > 0:
+                    _check_ours(st, name)
+                    return fd, st
+            except BaseException:
+                close_quietly(fs, fd)
+                raise
             close_quietly(fs, fd)
-            raise
+        raise OSError(errno.ESTALE, f"{name} is deleted as often as it is opened")
 
     @contextmanager
-    def _table(self, dir_fd: int) -> Generator[_Table]:
-        """The live table under its lock, rebuilt first when it cannot be used as it is."""
+    def _table(self, dir_fd: int, *, sync: bool = False) -> Generator[_Table]:
+        """The live table under its lock, rebuilt first when it cannot be used as it is. With
+        ``sync`` what the block wrote is on the disk once it is left, synced after the lock is
+        released: no take waits for it, and the durable lock keeps other writers of a ceiling
+        out."""
         assert self._durable_held, "the table's layout changes only under the durable lock"
         fs = self._cfg.fs
-        fd, _ = self._open_live(dir_fd)
+        fd, _ = self._open_ours(dir_fd, LIVE_NAME)
         try:
             self._flock(fd, fcntl.LOCK_EX, LIVE_NAME)
             table = _Table(fs, fd)
@@ -730,6 +742,9 @@ class _Files:
             if why is not None:
                 self._rebuild(table, why)
             yield table
+            if sync:
+                fs.flock(fd, fcntl.LOCK_UN)
+                fs.fdatasync(fd)
         finally:
             close_quietly(fs, fd)
 
@@ -883,13 +898,10 @@ class _Files:
         except OSError as exc:
             raise _unusable(exc, self._salvaged) from exc
         try:
-            fd, st = self._open_live(dir_fd)
+            fd, st = self._open_ours(dir_fd, LIVE_NAME)
             try:
-                lock_fd = fs.open_at(dir_fd, LOCK_NAME, _OPEN_FLAGS, 0o600)
-                try:
-                    _check_ours(fs, lock_fd, LOCK_NAME)
-                finally:
-                    close_quietly(fs, lock_fd)
+                lock_fd, _ = self._open_ours(dir_fd, LOCK_NAME)
+                close_quietly(fs, lock_fd)
                 self._flock(fd, fcntl.LOCK_SH, LIVE_NAME)
                 try:
                     why = _Table(fs, fd).problem(self.boot)
@@ -968,7 +980,9 @@ class _Files:
         when ``ahead`` and the count left is at most the stream's entry in ``ats`` (half its step
         when it has none); ``seat`` ``(key, n)`` makes the stream hand out ``n + 1`` next. A
         stream's step is its entry in ``steps`` when that is more than the store's own. The
-        durable file is replaced (synced) before any slot holds a new ceiling. Returns the slot
+        durable file is replaced (synced) before any slot holds a new ceiling, and a seat that
+        lowers its stream's ceiling syncs the live table too. More streams than
+        :data:`MAX_STREAMS` are refused (:class:`_Full`) with nothing written. Returns the slot
         index of every key."""
         block = self._cfg.block
         wide = steps or {}
@@ -991,6 +1005,8 @@ class _Files:
                         # a slot above its durable ceiling: the file is older than the table
                         # (restored, replaced), so every stream may be short in it
                         _merged(marks, table.ceilings())
+                        if len(marks) > MAX_STREAMS:
+                            raise _Full(key)
                         scanned = True
                     old = marks.get(key, 0)
                     step = max(block, wide.get(key, 0))
@@ -1012,9 +1028,14 @@ class _Files:
             if not plans and durable.invalid is None and not repaired:
                 return indices
             for key, plan in plans.items():
+                if key not in marks and len(marks) >= MAX_STREAMS:  # the new ones before it fit
+                    raise _Full(key)
                 marks[key] = plan.ceiling
             self._write_durable(dir_fd, durable, marks)
-            with self._table(dir_fd) as table:
+            # a slot on the disk may still hold the ceiling the stream had: no floor for a rebuild
+            lowered = any(p.ceiling < max(p.durable, p.before.ceiling) for p in plans.values())
+            assert seat is not None or not lowered, "only a seat lowers a ceiling"
+            with self._table(dir_fd, sync=lowered) as table:
                 for key, plan in plans.items():
                     index, now = self._locate(table, key, marks)
                     indices[key] = index
@@ -1025,20 +1046,21 @@ class _Files:
                     else:
                         first = max(now.next, plan.durable)  # another table took up to it
                     table.write(index, key, first, max(plan.ceiling, first))
-            self._event(
-                "sequence.extend",
-                why="seat" if seat else "ahead" if ahead else "need",
-                streams=[
-                    {"key": k, "from": p.durable, "to": p.ceiling, "next": p.before.next}
-                    for k, p in plans.items()
-                ],
-            )
+                self._event(
+                    "sequence.extend",
+                    why="seat" if seat else "ahead" if ahead else "need",
+                    streams=[
+                        {"key": k, "from": p.durable, "to": p.ceiling, "next": p.before.next}
+                        for k, p in plans.items()
+                    ],
+                )
         return indices
 
     def forget(self, stem: str | None, mid: int | None) -> list[Row]:
         """Drop the stored counts of the chosen streams (everything when both are ``None``, a
         key of another writer included), so the next take of each starts at 0, in every process
-        at once. Returns what was dropped, with the count each would have handed out next."""
+        at once and after a power loss (both files are synced). Returns what was dropped, with
+        the count each would have handed out next."""
         if not self._present():
             return []
         everything = stem is None and mid is None
@@ -1063,9 +1085,9 @@ class _Files:
                 gone.append((*parsed, nxt))
             for key in chosen:
                 marks.pop(key, None)
-            if chosen or durable.invalid is not None:
+            if chosen or durable.invalid is not None or marks != durable.marks:
                 self._write_durable(dir_fd, durable, marks)
-            with self._table(dir_fd) as table:
+            with self._table(dir_fd, sync=True) as table:
                 if everything:
                     table.wipe(self.boot)
                 else:
@@ -1077,7 +1099,7 @@ class _Files:
                             break
                         if slot.key == key:
                             table.write(index, key, 0, 0)
-            self._event("sequence.forget", streams=chosen)
+                self._event("sequence.forget", streams=chosen)
         return gone
 
     def snapshot(self) -> list[Stored]:
@@ -1096,7 +1118,7 @@ class _Files:
                 fd = -1
             if fd >= 0:
                 try:
-                    _check_ours(fs, fd, LIVE_NAME)
+                    _check_ours(fs.fstat(fd), LIVE_NAME)
                     self._flock(fd, fcntl.LOCK_SH, LIVE_NAME)
                     table = _Table(fs, fd)
                     if table.problem(self.boot) is None:
@@ -1157,6 +1179,39 @@ def _run(
 
 
 # -- the store -----------------------------------------------------------------------------
+
+
+class SequenceTakeError(IronbirdError):
+    """A count could not be taken (``IB-SEQ-005``, ``IB-SEQ-006``). The summary says that nothing
+    was sent, which is true of the take a packet waits for. A step ahead of it that is tried
+    again reports :meth:`retried` instead: a user told that nothing was sent may send again."""
+
+    def __init__(
+        self,
+        code: Code,
+        what: str,
+        hint: str,
+        *,
+        details: str = "",
+        cause: BaseException | None = None,
+    ) -> None:
+        super().__init__(code, f"{what}; nothing sent ({hint})", details, cause)
+        self._what: Final = what
+        self._hint: Final = hint
+
+    def retried(self, how: str) -> IronbirdError:
+        """The same failure, ending in ``how`` it is tried again."""
+        return IronbirdError(
+            self.code, f"{self._what}; {how} ({self._hint})", self.details, self.cause
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _Bound:
+    """How long a take may wait in all, and the instant (monotonic) at which that is over."""
+
+    wait_s: float
+    at: float
 
 
 class _Waiter:
@@ -1350,20 +1405,33 @@ class SequenceStore:
 
     # -- taking a count ------------------------------------------------------------------
 
-    async def lease(self, key: str, *, seat: int | None = None, span_send: bool = True) -> Lease:
+    def _bound(self, within_s: float | None = None) -> _Bound:
+        """The bound of a take that starts now: the store's own, or ``within_s`` if shorter."""
+        wait = self._wait if within_s is None else min(self._wait, max(within_s, 0.0))
+        return _Bound(wait, time.monotonic() + wait)
+
+    async def lease(
+        self,
+        key: str,
+        *,
+        seat: int | None = None,
+        span_send: bool = True,
+        within_s: float | None = None,
+    ) -> Lease:
         """The next count of ``key``, or ``seat`` when given (the stream then goes on from
         ``seat + 1`` in every process). Raises ``IB-SEQ-005`` or ``IB-SEQ-006``, handing out
-        nothing. Release the lease once the packet is handed off or given up."""
+        nothing, after ``within_s`` at the latest when that is less than the store's own bound.
+        Release the lease once the packet is handed off or given up."""
         if seat is not None and not 0 <= seat < MAX_COUNT - 1:
             raise IronbirdError(
                 Code.SEQ_TAKE,
                 f"no sequence count for {stream_text(key)}: {seat} is beyond the highest stored "
                 f"count ({MAX_COUNT - 2}); nothing sent",
             )
-        deadline = time.monotonic() + self._wait
-        await self._enter(key)
+        bound = self._bound(within_s)
+        await self._enter(key, bound)
         try:
-            return await self._take(key, seat, span_send, deadline)
+            return await self._take(key, seat, span_send, bound)
         except BaseException:
             self._end_lease()
             raise
@@ -1414,24 +1482,28 @@ class SequenceStore:
         raise."""
         return (await self.reserve(key, 1, seat=seat)).start
 
-    async def reserve(self, key: str, want: int, *, seat: int | None = None) -> range:
+    async def reserve(
+        self, key: str, want: int, *, seat: int | None = None, within_s: float | None = None
+    ) -> range:
         """:meth:`take` for ``want`` counts at once (fewer when the ceiling leaves fewer; a seat
-        is the one count): the range spent."""
-        lease = await self.lease(key, seat=seat, span_send=False)
+        is the one count): the range spent. ``within_s`` as for :meth:`lease`."""
+        lease = await self.lease(key, seat=seat, span_send=False, within_s=within_s)
         try:
             used = lease.commit(1 if seat is not None else want)
         finally:
             lease.release()
         return range(lease.count, lease.count + used)
 
-    async def _enter(self, key: str) -> None:
+    async def _enter(self, key: str, bound: _Bound) -> None:
         """This process's turn to take (one send at a time holds the lock of the live table)."""
         if self._turn.locked():  # another send of this process holds it: wait, bounded
             try:
-                async with asyncio.timeout(self._wait):
+                async with asyncio.timeout(max(bound.at - time.monotonic(), 0.0)):
                     await self._turn.acquire()
             except TimeoutError:
-                raise self._busy(key, "the previous send of this process did not finish") from None
+                raise self._busy(
+                    key, "the previous send of this process did not finish", bound
+                ) from None
         else:
             await self._turn.acquire()  # free: taken without suspending
 
@@ -1442,49 +1514,49 @@ class SequenceStore:
         ordered = sorted(set(keys))
         if not ordered or self._cfg is None:
             return
-        await self._enter(ordered[0])
+        await self._enter(ordered[0], self._bound())
         try:
-            deadline = time.monotonic() + self._wait
-            if await self._ready(ordered[0], deadline):
+            bound = self._bound()
+            if await self._ready(ordered[0], bound):
                 self._remember(
                     await self._work(
                         ordered[0],
-                        deadline,
+                        bound,
                         partial(_extend_ahead, ordered, dict(self._steps), dict(self._ats)),
                     )
                 )
         finally:
             self._end_lease()
 
-    async def _take(self, key: str, seat: int | None, span_send: bool, deadline: float) -> Lease:
-        if not await self._ready(key, deadline):
+    async def _take(self, key: str, seat: int | None, span_send: bool, bound: _Bound) -> Lease:
+        if not await self._ready(key, bound):
             assert self._memory is not None
             count = self._memory.get(key, 0) if seat is None else seat
             self._memory[key] = count  # commit moves it on
             return Lease(self, key, count, index=None, ceiling=0, span_send=span_send)
         if seat is not None:
             indices = await self._work(
-                key, deadline, partial(_extend_one, key, seat, dict(self._steps))
+                key, bound, partial(_extend_one, key, seat, dict(self._steps))
             )
             self._remember(indices)
-            await self._lock_main(key, deadline)
+            await self._lock_main(key, bound)
             return Lease(self, key, seat, index=None, ceiling=0, span_send=span_send)
         while True:
-            await self._lock_main(key, deadline)
+            await self._lock_main(key, bound)
             taken = self._try_take(key)
             if not isinstance(taken, str):
                 index, count, ceiling = taken
                 return Lease(self, key, count, index=index, ceiling=ceiling, span_send=span_send)
             self._unlock_main()
             if taken == "reopen":
-                await self._reopen(key, deadline)
+                await self._reopen(key, bound)
                 continue
             task = self._prefetch
             if key in self._raising and task is not None and not task.done():
-                await asyncio.wait({task}, timeout=max(0.0, deadline - time.monotonic()))
+                await asyncio.wait({task}, timeout=max(0.0, bound.at - time.monotonic()))
                 continue  # raised ahead meanwhile: no second worker contending for the lock
             self._remember(
-                await self._work(key, deadline, partial(_extend_one, key, None, dict(self._steps)))
+                await self._work(key, bound, partial(_extend_one, key, None, dict(self._steps)))
             )
 
     def _try_take(self, key: str) -> tuple[int, int, int] | Literal["slow", "reopen"]:
@@ -1575,7 +1647,7 @@ class SequenceStore:
         if self._turn.locked():
             self._turn.release()
 
-    async def _lock_main(self, key: str, deadline: float) -> None:
+    async def _lock_main(self, key: str, bound: _Bound) -> None:
         """The live lock for a take. A free lock is taken on the loop; a contended one is polled
         by a helper thread (a sleep on the loop lasts a millisecond at least, and a process
         that takes in a tight loop gets the lock back before such a sleep ends)."""
@@ -1590,7 +1662,7 @@ class SequenceStore:
                 raise self._failed(key, exc) from exc
         waiter = _Waiter()
         try:
-            got = await self._lockers.call(partial(_poll_lock, self._fs, main.fd, deadline, waiter))
+            got = await self._lockers.call(partial(_poll_lock, self._fs, main.fd, bound.at, waiter))
         except BaseException as exc:  # cancelled, or the helper failed
             if not waiter.abandon():  # the lock came in as the wait ended: give it back
                 with contextlib.suppress(OSError):
@@ -1599,12 +1671,12 @@ class SequenceStore:
                 raise self._failed(key, exc) from exc
             raise
         if not got:
-            raise self._busy(key, f"{LIVE_NAME} stayed locked {self._holder()}")
+            raise self._busy(key, f"{LIVE_NAME} stayed locked {self._holder()}", bound)
         self._main_locked = True
 
     # -- opening, workers ------------------------------------------------------------------
 
-    async def _ready(self, key: str, deadline: float) -> bool:
+    async def _ready(self, key: str, bound: _Bound) -> bool:
         """``True`` once the files are open for takes, ``False`` when counting in memory."""
         if self._memory is not None:
             return False
@@ -1614,7 +1686,7 @@ class SequenceStore:
             self._record_memory(self._memory_why, None, {}, "")
             return False
         try:
-            self._main = await self._work(key, deadline, lambda f: f.open_main())
+            self._main = await self._work(key, bound, lambda f: f.open_main())
         except _UnusableError as exc:
             if self._opened:  # counts were handed out from the files: memory could repeat them
                 raise self._failed(key, exc.cause) from exc.cause
@@ -1623,7 +1695,7 @@ class SequenceStore:
         self._opened = True
         return True
 
-    async def _reopen(self, key: str, deadline: float) -> None:
+    async def _reopen(self, key: str, bound: _Bound) -> None:
         old = self._main
         assert old is not None and not self._main_locked
         self._main = None
@@ -1638,7 +1710,7 @@ class SequenceStore:
                 "carry on from the stored ceilings",
             )
         )
-        if not await self._ready(key, deadline):
+        if not await self._ready(key, bound):
             raise AssertionError("open once, never memory")  # pragma: no cover
 
     async def _to_memory(self, why: str, cause: BaseException, salvaged: Mapping[str, int]) -> None:
@@ -1716,29 +1788,33 @@ class SequenceStore:
         for warning in out.warnings:
             self._report(warning)
 
-    async def _work(self, key: str, deadline: float, work: Callable[[_Files], _T]) -> _T:
+    async def _work(self, key: str, bound: _Bound, work: Callable[[_Files], _T]) -> _T:
         """:meth:`_call` for a take: every failure becomes the take's coded error."""
         try:
-            return await self._call(deadline, work)
+            return await self._call(bound.at, work)
         except _UnusableError:
             raise
         except _LockTimeout as exc:
-            raise self._busy(key, f"{exc.name} stayed locked {self._holder()}") from exc
+            raise self._busy(key, f"{exc.name} stayed locked {self._holder()}", bound) from exc
         except _CallTimeout as exc:
-            raise self._busy(key, "the sequence state files did not answer") from exc
+            raise self._busy(key, "the sequence state files did not answer", bound) from exc
         except _Full as exc:
             self._record("sequence.full", {"key": exc.key, "streams": MAX_STREAMS})
-            raise IronbirdError(
+            raise SequenceTakeError(
                 Code.SEQ_FULL,
                 f"no sequence count for {stream_text(exc.key)}: {MAX_STREAMS} streams already have "
-                "stored counts; nothing sent (ib seq reset the streams no longer used)",
+                "stored counts",
+                "ib seq reset the streams no longer used",
+                cause=exc,
             ) from exc
         except _Exhausted as exc:
             self._record("sequence.exhausted", {"key": exc.key, "limit": MAX_COUNT})
-            raise IronbirdError(
+            raise SequenceTakeError(
                 Code.SEQ_TAKE,
                 f"no sequence count for {stream_text(exc.key)}: the stored count is at its limit "
-                f"({MAX_COUNT - 1}); nothing sent (ib seq reset this stream)",
+                f"({MAX_COUNT - 1})",
+                "ib seq reset this stream",
+                cause=exc,
             ) from exc
         except (OSError, OffLoopBusy, RuntimeError) as exc:
             raise self._failed(key, exc) from exc
@@ -1750,24 +1826,24 @@ class SequenceStore:
             return "by a worker of this process that has not returned"
         return "by another process"
 
-    def _busy(self, key: str, what: str) -> IronbirdError:
+    def _busy(self, key: str, what: str, bound: _Bound) -> SequenceTakeError:
         hint = (
             "is the disk hung?"
             if self._offloop.running
             else "is another ib process stopped, or the disk hung?"
         )
-        return IronbirdError(
+        return SequenceTakeError(
             Code.SEQ_TAKE,
-            f"no sequence count for {stream_text(key)}: {what} within {self._wait:g} s; nothing "
-            f"sent ({hint})",
+            f"no sequence count for {stream_text(key)}: {what} within {bound.wait_s:.3g} s",
+            hint,
         )
 
-    def _failed(self, key: str, exc: BaseException) -> IronbirdError:
+    def _failed(self, key: str, exc: BaseException) -> SequenceTakeError:
         why = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
-        return IronbirdError(
+        return SequenceTakeError(
             Code.SEQ_TAKE,
-            f"no sequence count for {stream_text(key)} ({why or type(exc).__name__}); nothing "
-            f"sent: check {self._directory} or set IRONBIRD_STATE_DIR",
+            f"no sequence count for {stream_text(key)} ({why or type(exc).__name__})",
+            f"check {self._directory} or set IRONBIRD_STATE_DIR",
             details=f"{type(exc).__name__}: {exc}",
             cause=exc,
         )
@@ -1959,31 +2035,33 @@ class SeriesCounts:
         is only done for a start more than :data:`PRIME_TAKE_WITHIN_S` away (a nearer one has
         phase two do both at once), and there it is an optimization: a failure, or no answer
         before phase two is due, is returned (``IB-SEQ-005`` or ``IB-SEQ-006``) for the caller to
-        ledger as a warning, and phase two tries again. Nothing is sent."""
+        report as a warning, saying that phase two tries again. Nothing is sent."""
         assert self._reserved == 0 and self._task is None
         if start_in_s <= PRIME_TAKE_WITHIN_S:
             return None
+        again = f"trying again {PRIME_TAKE_WITHIN_S:g} s before the start"
         try:
             async with asyncio.timeout(start_in_s - PRIME_TAKE_WITHIN_S):
                 await self._store.preraise([self._key])
-        except IronbirdError as exc:
-            return exc
+        except SequenceTakeError as exc:
+            return exc.retried(again)
         except TimeoutError:
             return IronbirdError(
                 Code.SEQ_TAKE,
-                f"the sequence state files did not answer for {stream_text(self._key)} before "
-                "the start is due; the count is taken then",
+                f"the sequence state files did not answer yet for {stream_text(self._key)}; "
+                f"{again} (is another ib process stopped, or the disk hung?)",
             )
         return None
 
-    async def prime_take(self) -> None:
+    async def prime_take(self, within_s: float | None = None) -> None:
         """Phase two, shortly before the start (:data:`PRIME_TAKE_WITHIN_S`; at once for a
         start no later): seat ``--sequence`` and reserve the first counts, which :meth:`next`
         then hands out, so that no file is opened and no sync waited for at the start itself (a
         count taken hours ahead would be passed by every send that came meanwhile). Raises
-        ``IB-SEQ-005`` or ``IB-SEQ-006``, with nothing sent."""
+        ``IB-SEQ-005`` or ``IB-SEQ-006``, with nothing sent, ``within_s`` seconds from now at the
+        latest: a series that could not start after that gives the wait up, and seats nothing."""
         assert self._reserved == 0 and self._task is None
-        got = await self._store.reserve(self._key, self._want(), seat=self._seat)
+        got = await self._store.reserve(self._key, self._want(), seat=self._seat, within_s=within_s)
         self._seat = None  # seated: kept until then, so a failed take can be tried again
         self._hold(got)
 
