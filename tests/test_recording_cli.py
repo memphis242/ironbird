@@ -183,7 +183,7 @@ def test_record_split_makes_parts(tmp_path: Path, env: dict[str, str], mock_code
         with RecordingReader(part) as reader:
             assert reader.meta.part == number
         total += report.frames
-    assert total == 1600  # nothing is lost at a part boundary, or at the stop
+    assert total == 1600  # nothing is lost at a part boundary
 
 
 def test_record_usage_errors_exit_2(tmp_path: Path, env: dict[str, str]) -> None:

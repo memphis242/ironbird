@@ -469,6 +469,7 @@ def test_a_brief_exclusive_probe_does_not_make_a_closed_part_look_live(
         monkeypatch.setattr(reader_module, "time", SimpleNamespace(sleep=end_the_probe))
         with RecordingReader(rec.parts[1]) as reader:
             assert not reader.writer_active and reader.locked
-        assert len(waits) == 1 and waits[0] > 0  # one refusal, then a pause and the lock
+        # one refusal, then a pause that outlasts a probe (a few ms at most), then the lock
+        assert len(waits) == 1 and waits[0] >= 0.005
     finally:
         os.close(fd)

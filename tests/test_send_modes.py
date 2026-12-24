@@ -1356,7 +1356,8 @@ def paced_by_receiver(port: int) -> str:
         "_count = itertools.count()\n"
         "def _paced(self, data, stop):\n"
         f"    if next(_count) % {PACED_BURST} == 0:\n"
-        f"        wait_until(lambda: udp_rx_queued({port}) == 0, timeout=60)\n"
+        # shorter than the parent's own wait for the send, so a stall is reported from here
+        f"        wait_until(lambda: udp_rx_queued({port}) == 0, timeout=40)\n"
         "    return _send(self, data, stop)\n"
         "udp.UdpThreadSender.send = _paced\n"
     )
@@ -2347,7 +2348,9 @@ def test_a_far_start_takes_its_seat_before_the_start_not_at_it(
         if start - waiting < PRIME_WITHIN_NS + WAITING_HEADROOM_NS:  # not the far case
             lead = longer_lead(lead, waiting - launched)
             continue
-        assert 0 <= first < hold_s * SEC / 2, (  # not early, and not held until the lock is free
+        # Not early, and not held until the lock is free. The start is a wall-clock time and the
+        # pacer's last second runs on the monotonic clock, so a clock slew of a few ms is allowed.
+        assert -5 * MS <= first < hold_s * SEC / 2, (
             f"the first packet came {first / MS:.0f} ms after its start"
         )
         return
