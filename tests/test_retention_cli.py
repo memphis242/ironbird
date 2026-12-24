@@ -242,6 +242,8 @@ def test_json_output_is_one_document_with_the_plan(state: Path) -> None:
         ("--until-under", "64MB"),
         ("--until-under", "010MiB"),
         ("--until-under", "unlimited"),
+        ("--until-under", "66461TiB"),
+        ("--until-under", "8192TiB"),
         ("--keep", "-1"),
         ("--keep", "1001"),
         ("--keep", "01"),

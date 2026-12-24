@@ -16,6 +16,10 @@ from ironbird import units
         ("2GiB", 2 << 30),
         ("1TiB", 1 << 40),
         ("999999999999B", 999_999_999_999),
+        ("999999999999KiB", 999_999_999_999 << 10),
+        ("8589934591MiB", (1 << 53) - (1 << 20)),
+        ("8388607GiB", (1 << 53) - (1 << 30)),
+        ("8191TiB", (1 << 53) - (1 << 40)),
     ],
 )
 def test_sizes_in_the_grammar_parse(text: str, expected: int) -> None:
@@ -29,6 +33,23 @@ def test_sizes_in_the_grammar_parse(text: str, expected: int) -> None:
 )  # fmt: skip
 def test_sizes_outside_the_grammar_are_none(text: str) -> None:
     assert units.parse_size(text) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "66461TiB",  # found by the nightly grammar fuzzer
+        "8192TiB",
+        "999999999999TiB",
+        "8388608GiB",
+        "999999999999GiB",
+        "8589934592MiB",
+        "999999999999MiB",
+    ],
+)
+def test_sizes_of_2_to_the_53_bytes_or_more_are_none(text: str) -> None:
+    assert units.parse_size(text) is None
+    assert units.suggest_size(text) is None
 
 
 @pytest.mark.parametrize(
