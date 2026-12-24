@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -115,7 +115,6 @@ from ironbird.retnotices import Notices
 from ironbird.retservice import Retention
 from ironbird.sanitize import hex_preview
 from ironbird.sendmodes import (
-    START_LEAD_NS,
     Grid,
     SendPlan,
     SystemClock,
@@ -1640,8 +1639,9 @@ async def _send_series(
     link = await session.series_link(target)  # the link opens here, before any packet is built
     open_ns = time.monotonic_ns() - opening
     now_wall = time.time_ns()
-    # the same refusal as start_grid's, before anything is planned from a window the open closed
-    check_open_window(plan, now_wall + START_LEAD_NS)
+    # the same refusal as start_grid's, before anything is planned or a count is taken for a
+    # window the open closed
+    check_open_window(plan, now_wall)
     tally = Tally(planned=plan.planned(plan.start_wall_ns or now_wall))
     run.series, run.series_command = tally, command  # a signal from here on reports the count
     rate = None if plan.every_ns is None else NS_PER_S / plan.every_ns
@@ -1871,9 +1871,15 @@ async def _send_series(
 
     try:
         try:
+            during, spent = "ib waited for the start", ""
             if counts is not None:
-                await _prime_counts(session, counts, plan.start_wall_ns)
-            grid = await start_grid(plan, SystemClock())
+                await _prime_counts(session, counts, plan)
+                during = "ib took its sequence count and waited for the start"
+                if req.sequence is not None:
+                    spent = (
+                        f", but --sequence {req.sequence} is set: the next send counts on from it"
+                    )
+            grid = await start_grid(plan, SystemClock(), during=during, spent=spent)
             tally.planned = grid.planned
             tally.first_mono_ns = tally.last_mono_ns = grid.start_mono
             waiter = ThreadWaiter(SPIN_NS if spins else 0)
@@ -1902,12 +1908,14 @@ async def _send_series(
     return 0
 
 
-async def _prime_counts(session: Session, counts: SeriesCounts, start_wall_ns: int | None) -> None:
+async def _prime_counts(session: Session, counts: SeriesCounts, plan: SendPlan) -> None:
     """Get the series' first counts ready before its start, in two phases: at launch the files
     are opened and the ceiling raised (a failure there is a warning when the start is far
     enough to try again), and :data:`~ironbird.seqstate.PRIME_TAKE_WITHIN_S` before the start
     ``--sequence`` is seated and the first counts reserved, where a failure is the coded error,
-    before anything is sent."""
+    before anything is sent. The second phase waits no longer than the window of the series
+    leaves room for a packet, so a series that is refused for that has seated nothing."""
+    start_wall_ns = plan.start_wall_ns
     lead_s = 0.0 if start_wall_ns is None else (start_wall_ns - time.time_ns()) / NS_PER_S
     problem = await counts.prime_open(lead_s)
     if problem is not None:
@@ -1917,7 +1925,13 @@ async def _prime_counts(session: Session, counts: SeriesCounts, start_wall_ns: i
         await wait_for_wall(
             SystemClock(), start_wall_ns - round(PRIME_TAKE_WITHIN_S * NS_PER_S), PRIME_FINE_NS
         )
-    await counts.prime_take()
+    within_s: float | None = None
+    last_ns = plan.last_start_ns
+    if last_ns is not None:
+        now_ns = time.time_ns()
+        check_open_window(plan, now_ns, "ib waited for the start")
+        within_s = (last_ns - now_ns) / NS_PER_S
+    await counts.prime_take(within_s)
 
 
 def _sequence_store(session: Session) -> SequenceStore:
@@ -1936,20 +1950,37 @@ def _sequence_store(session: Session) -> SequenceStore:
     )
 
 
-def _sequence_masks(session: Session, config: SystemConfig) -> dict[tuple[str, str], int]:
-    """The sequence field mask of each configured node's command and telemetry profile, by
-    ``(node stem, kind)``; a node whose definitions do not load is left out (shown unmasked)."""
+def _sequence_masks(
+    session: Session, config: SystemConfig, stems: Set[str]
+) -> dict[tuple[str, str], int]:
+    """The sequence field mask of the command and telemetry profile of each configured node in
+    ``stems``, by ``(node stem, kind)``. A node whose definitions do not load is left out, its
+    counts shown unmasked, with its error as a warning."""
     masks: dict[tuple[str, str], int] = {}
     for name in config.nodes:
+        if node_stem(name) not in stems:
+            continue
         try:
             codec = session.codec_for(name)
-        except IronbirdError:
+        except IronbirdError as exc:
+            session.report(exc, context="seq show", level=Level.WARNING)
             continue
         for kind in (MessageKind.COMMAND, MessageKind.TELEMETRY):
             field = codec.profile(kind).sequence_field
             if field is not None:
                 masks[(node_stem(name), kind.value)] = field.mask
     return masks
+
+
+async def _seq_node(config: SystemConfig, store: SequenceStore, node: str) -> str:
+    """The node ``ib seq`` is asked about: a configured one by name or alias, or one that is no
+    longer configured, by the name its stored counts have."""
+    try:
+        return config.resolve(node).name
+    except IronbirdError:
+        if node_stem(node) == node and any(row[0] == node for row in await store.stored()):
+            return node
+        raise
 
 
 def _seq_mid(session: Session, node: str, text: str) -> int:
@@ -1985,8 +2016,9 @@ def seq_show(
     only: no file is created or changed, an invalid one included."""
 
     async def body(session: Session, config: SystemConfig, run: _Run) -> int:
-        wanted = config.resolve(node).name if node is not None else None
-        rows = await _sequence_store(session).stored()
+        store = _sequence_store(session)
+        wanted = await _seq_node(config, store, node) if node is not None else None
+        rows = await store.stored()
         if wanted is not None:
             rows = [r for r in rows if r[0] == node_stem(wanted)]
         if not rows:
@@ -1994,7 +2026,7 @@ def seq_show(
                 "no stored sequence counts" + (f" for {term(wanted)}" if wanted else "")
             )
             return 0
-        masks = _sequence_masks(session, config)
+        masks = _sequence_masks(session, config, {row[0] for row in rows})
         run.console.out("NODE KIND MID NEXT" + (" COUNT CEILING" if run.verbose else ""))
         for row in rows:
             mask = masks.get((row[0], row[1]))
@@ -2028,9 +2060,10 @@ def seq_reset(
         raise typer.BadParameter("say what to reset: NODE MID, NODE, or --all")
 
     async def body(session: Session, config: SystemConfig, run: _Run) -> int:
-        target = config.resolve(node).name if node is not None else None
+        store = _sequence_store(session)
+        target = await _seq_node(config, store, node) if node is not None else None
         wanted = _seq_mid(session, target, mid) if target is not None and mid is not None else None
-        gone = await _sequence_store(session).forget(target, wanted)
+        gone = await store.forget(target, wanted)
         session.ledger.record(
             "action",
             "seq.reset",

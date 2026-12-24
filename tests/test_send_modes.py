@@ -33,8 +33,9 @@ from ironbird import sendmodes as sm
 from ironbird.config import Endpoint
 from ironbird.errors import Code, IronbirdError
 from ironbird.filter.lexer import parse_time
-from ironbird.ledger import TxSeries
-from ironbird.seqstate import PRIME_TAKE_WITHIN_S
+from ironbird.ledger import MAX_WINDOW_RUNS, TxSeries
+from ironbird.notice import Level
+from ironbird.seqstate import MAX_BATCH, PRIME_TAKE_WITHIN_S, SequenceStore
 from ironbird.transport.udp import SEND_WAIT_S, UdpThreadSender, UdpTransport
 from ledgerutil import records_in_order
 from recutil import CLI_MAIN, EXAMPLES, Proc, run_ib
@@ -1067,6 +1068,78 @@ def test_a_long_series_keeps_the_first_packets_and_counts_the_rest_in_windows() 
     assert windows[0]["first_seq"] == 5 and windows[-1]["last_seq"] == 999
 
 
+def window_counts(ledger: FakeLedger, result: str = "sent") -> list[int]:
+    """Every count the windows of ``ledger`` name for packets with ``result``."""
+    out: list[int] = []
+    for event, fields in ledger.records:
+        text = fields.get(f"{result}_seqs", "") if event == "tx.command.window" else ""
+        for run in filter(None, text.split(",")):
+            first, last = map(int, run.split("-"))
+            assert first <= last
+            out += range(first, last + 1)
+    return out
+
+
+def test_the_counts_of_interleaved_senders_are_each_in_one_ledger(tmp_path: Path) -> None:
+    """Two `ib send --repeat 5000` at once left windows of 1272..9999 and 1144..9831: with only
+    the first and last count of a window, who sent a count could not be told. Two stores on one
+    directory stand for the two processes."""
+
+    async def scenario() -> tuple[list[FakeLedger], list[list[int]]]:
+        ledgers = [FakeLedger(), FakeLedger()]
+        used: list[list[int]] = [[], []]
+        stores = [
+            SequenceStore(tmp_path, report=lambda e: pytest.fail(str(e)), lock_wait_s=20.0)
+            for _ in ledgers
+        ]
+        records = [TxSeries(ledger, full=0) for ledger in ledgers]  # type: ignore[arg-type]
+        for turn in range(400):
+            who = turn % 2 if turn % 7 else 0  # one of them sometimes gets two in a row
+            for n in await stores[who].reserve("fc/command/0x1890", 20):
+                records[who].record("NOOP", "fc", result="sent", sent=True, size=8, sequence=n)
+                used[who].append(n)
+        for series, store in zip(records, stores, strict=True):
+            series.close()
+            await store.aclose()
+        return ledgers, used
+
+    ledgers, used = asyncio.run(scenario())
+    named = [window_counts(ledger) for ledger in ledgers]
+    assert named == used
+    assert not set(named[0]) & set(named[1])
+    assert sorted(named[0] + named[1]) == list(range(len(used[0]) + len(used[1])))
+
+
+def test_a_window_with_too_many_runs_is_closed_early_and_loses_no_count() -> None:
+    ledger = FakeLedger()
+    series = TxSeries(ledger, full=0, window_s=1e9)  # type: ignore[arg-type]
+    wanted = list(range(0, 5 * MAX_WINDOW_RUNS, 2))  # each a run of its own
+    for n in wanted:
+        series.record("NOOP", "fc", result="sent", sent=True, size=8, sequence=n)
+    series.close()
+    windows = [f for e, f in ledger.records if e == "tx.command.window"]
+    assert window_counts(ledger) == wanted
+    assert all(1 <= len(w["sent_seqs"].split(",")) <= MAX_WINDOW_RUNS for w in windows)
+    assert sum(w["packets"] for w in windows) == len(wanted) and len(windows) == 3
+
+
+def test_a_window_names_unused_counts_apart_and_splits_at_the_wrap_of_the_field() -> None:
+    ledger = FakeLedger()
+    series = TxSeries(ledger, full=0)  # type: ignore[arg-type]
+    for n in (16381, 16382, 16383, 0, 1, 2, 3):
+        result = "skipped" if n in (0, 1) else "sent"
+        series.record("NOOP", "fc", result=result, sent=result == "sent", size=8, sequence=n)
+    series.close()
+    assert window_counts(ledger) == [16381, 16382, 16383, 2, 3]
+    assert window_counts(ledger, "skipped") == [0, 1]
+    (_, window), *more = ledger.records
+    assert not more and (window["first_seq"], window["last_seq"]) == (16381, 3)
+    bare = TxSeries(ledger, full=0)  # type: ignore[arg-type]
+    bare.record("NOOP", "fc", result="sent", sent=True, size=8, sequence=None)
+    bare.close()
+    assert "sent_seqs" not in ledger.records[-1][1]  # a header with no sequence field
+
+
 # -- the flags ---------------------------------------------------------------------------------
 
 
@@ -2033,6 +2106,154 @@ def test_an_until_window_the_link_open_closed_is_a_usage_error_not_an_internal_o
     assert Code.CLI_USAGE.value in result.output and Code.INTERNAL.value not in result.output
 
 
+class _PrimedCounts:
+    """A series' counts whose first phase ends in ``problem``."""
+
+    def __init__(self, problem: IronbirdError | None) -> None:
+        self.problem = problem
+        self.taken: list[int] = []  # when the second phase ran
+
+    async def prime_open(self, start_in_s: float) -> IronbirdError | None:
+        return self.problem
+
+    async def prime_take(self, within_s: float | None = None) -> None:
+        self.taken.append(time.time_ns())
+
+
+class _Shown:
+    def __init__(self) -> None:
+        self.reports: list[tuple[IronbirdError, Level | None]] = []
+
+    def report(
+        self, error: IronbirdError, *, context: str = "", level: Level | None = None
+    ) -> None:
+        self.reports.append((error, level))
+
+
+def test_counts_are_taken_shortly_before_a_far_start_not_at_launch() -> None:
+    """A count taken at launch is passed by every send that comes before the start."""
+    from ironbird.cli.main import PRIME_FINE_NS, _prime_counts
+
+    counts, shown = _PrimedCounts(None), _Shown()
+    start = time.time_ns() + PRIME_WITHIN_NS + 300 * MS
+    plan = sm.SendPlan(start, 1, None, None, None, False)
+    asyncio.run(_prime_counts(shown, counts, plan))  # type: ignore[arg-type]
+    (taken,) = counts.taken
+    assert start - taken <= PRIME_WITHIN_NS + PRIME_FINE_NS
+    assert shown.reports == []
+
+
+def test_a_failed_first_phase_is_shown_as_a_warning_and_the_counts_are_still_taken() -> None:
+    from ironbird.cli.main import _prime_counts
+
+    problem = IronbirdError(Code.SEQ_TAKE, "locked")
+    counts, shown = _PrimedCounts(problem), _Shown()
+    plan = sm.SendPlan(time.time_ns() + PRIME_WITHIN_NS + 50 * MS, 1, None, None, None, False)
+    asyncio.run(_prime_counts(shown, counts, plan))  # type: ignore[arg-type]
+    assert shown.reports == [(problem, Level.WARNING)] and len(counts.taken) == 1
+
+
+def invoke_send(
+    monkeypatch: pytest.MonkeyPatch, config: Path, env: dict[str, str], *args: str
+) -> Any:
+    """``ib send fc MOCK_NOOP`` in this process, so that a test can hold its locks or slow a
+    step of it down."""
+    from typer.testing import CliRunner
+
+    from ironbird.cli.main import app
+
+    for name in ("IRONBIRD_STATE_DIR", "IRONBIRD_RECORD_DIR"):
+        monkeypatch.setenv(name, env[name])
+    monkeypatch.delenv("IRONBIRD_CONFIG", raising=False)
+    return CliRunner().invoke(app, ["-c", str(config), "send", "fc", "MOCK_NOOP", *args])
+
+
+@pytest.mark.parametrize(
+    "mode", [("--at", "+3s", "--until", "+4s"), ("--until", "+4s")], ids=["at", "until"]
+)
+def test_a_series_whose_window_closes_on_a_lock_blames_the_lock_and_seats_nothing(
+    tmp_path: Path,
+    setup: tuple[Path, int, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: tuple[str, ...],
+) -> None:
+    """With the sequence state locked past the window, the refusal blamed the link open, and the
+    stream was left at `--sequence` + 1 by a series that sent nothing. The lock is released 3 s
+    after the window: a series that still waits for it then would take the count."""
+    import fcntl
+
+    config, port, env = setup
+    with sink_for(port) as sink:
+        send_ok(tmp_path, config, env, "MOCK_NOOP")
+        wait_for_packets(sink, 1)
+        holder = os.open(tmp_path / "state" / "sequence-state.lock", os.O_RDWR)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        release = threading.Timer(7.0, fcntl.flock, (holder, fcntl.LOCK_UN))
+        release.start()
+        try:
+            result = invoke_send(
+                monkeypatch, config, env, "--sequence", "40", "--every", "100ms", *mode
+            )
+        finally:
+            release.cancel()
+            release.join()
+            os.close(holder)
+        assert result.exit_code == 1, result.output
+        assert Code.SEQ_TAKE.value in result.output
+        assert Code.CLI_USAGE.value not in result.output
+        assert sink.count == 1
+        send_ok(tmp_path, config, env, "MOCK_NOOP")
+        wait_for_packets(sink, 2)
+        assert sink.sequences() == [0, 1]  # the stream was not moved
+
+
+def test_a_link_open_that_outlasts_the_window_seats_nothing(
+    tmp_path: Path, setup: tuple[Path, int, dict[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ironbird.session import Session
+
+    config, _port, env = setup
+    real = Session.series_link
+
+    async def slow_open(self: Session, target: Any) -> Any:
+        await asyncio.sleep(1.5)
+        return await real(self, target)
+
+    monkeypatch.setattr(Session, "series_link", slow_open)
+    mode = ("--at", "+500ms", "--every", "100ms", "--until", "+1s", "--sequence", "40")
+    result = invoke_send(monkeypatch, config, env, *mode)
+    assert result.exit_code == 2 and Code.CLI_USAGE.value in result.output, result.output
+    assert not (tmp_path / "state" / "sequence-state.json").exists()
+    # refused as the link opened, before the series is planned
+    assert not [e for e in ledger_events(tmp_path) if e["event"] == "send.plan"]
+
+
+def test_a_seat_that_a_refused_series_did_take_is_named_in_the_refusal(
+    tmp_path: Path, setup: tuple[Path, int, dict[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A take that ends as the window does has set the stream: the refusal has to say so (an
+    assertion on wording, but only on the option and its value)."""
+    from ironbird.seqstate import SeriesCounts
+
+    config, port, env = setup
+    real = SeriesCounts.prime_take
+
+    async def take_then_stall(self: SeriesCounts, within_s: float | None = None) -> None:
+        await real(self, within_s)
+        await asyncio.sleep((within_s or 0.0) + 0.1)
+
+    monkeypatch.setattr(SeriesCounts, "prime_take", take_then_stall)
+    with sink_for(port) as sink:
+        mode = ("--every", "100ms", "--until", "+3s", "--sequence", "40")
+        result = invoke_send(monkeypatch, config, env, *mode)
+        assert result.exit_code == 2 and Code.CLI_USAGE.value in result.output, result.output
+        assert "--sequence 40" in result.output
+        assert sink.count == 0
+        send_ok(tmp_path, config, env, "MOCK_NOOP")
+        wait_for_packets(sink, 1)
+        assert sink.sequences() == [41]
+
+
 def test_a_far_start_takes_its_seat_before_the_start_not_at_it(
     tmp_path: Path, setup: tuple[Path, int, dict[str, str]]
 ) -> None:
@@ -2157,18 +2378,27 @@ def test_two_periodic_series_at_once_interleave_without_a_repeated_count(
 def test_a_reset_during_a_series_restarts_its_counts_at_zero(
     tmp_path: Path, setup: tuple[Path, int, dict[str, str]]
 ) -> None:
+    """The series runs until the test has seen the reset in it and interrupts it, however long
+    `ib seq reset` takes to start on a loaded host."""
     config, port, env = setup
     with sink_for(port) as sink:
-        proc, _ = ib_send(tmp_path, config, env, "MOCK_NOOP", "--every", "10ms", "--for", "2s")
-        try:
-            deadline = time.monotonic() + 20
-            while sink.count < 30:
+        proc, _ = ib_send(tmp_path, config, env, "MOCK_NOOP", "--every", "10ms", "--for", "10m")
+
+        def run_until(reached: Callable[[], bool]) -> None:
+            deadline = time.monotonic() + 60
+            while not reached():
                 assert proc.popen.poll() is None, proc.stderr
                 assert time.monotonic() < deadline
                 time.sleep(0.02)
+
+        try:
+            run_until(lambda: sink.count >= 30)
             done = run_ib(tmp_path, ["-c", str(config), "seq", "reset", "fc"], env)
             assert done.returncode == 0, done.stderr
-            assert proc.finish(timeout=30) == 0, proc.stderr
+            at_reset = sink.count
+            run_until(lambda: 0 in sink.sequences()[1:] and sink.count >= at_reset + 30)
+            proc.popen.send_signal(signal.SIGINT)
+            assert proc.finish(timeout=60) == 130, proc.stderr
         finally:
             proc.kill()
         time.sleep(0.2)
@@ -2179,9 +2409,9 @@ def test_a_reset_during_a_series_restarts_its_counts_at_zero(
     assert before == list(range(len(before)))  # from 0 until the reset
     assert after[0] == 0 and consecutive(after)  # then from 0 again
     # and the series left the stream where it ended: above its last packet, by the counts it had
-    # reserved and not used (fewer than a batch)
+    # reserved or built and not used
     with sink_for(port) as sink:
         send_ok(tmp_path, config, env, "MOCK_NOOP")
         wait_for_packets(sink, 1)
         (next_count,) = sink.sequences()
-        assert 0 <= (next_count - after[-1] - 1) % 16384 < 32
+        assert 0 <= (next_count - after[-1] - 1) % 16384 <= MAX_BATCH + 8

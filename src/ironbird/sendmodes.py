@@ -30,7 +30,8 @@ during the series is not followed. The packets are sent by the pacer thread
 The start. With ``--at``, the start and the window are fixed by the wall clock before the link
 is opened: a link that opens after T makes the first slots late, and they are skipped and
 counted as any late slot is (a series with no ``--every`` is sent late, and says how late); a
-window that passes entirely during the open is refused with nothing sent. With no ``--at`` the
+window that passes entirely during the open, or while the first sequence count is waited for, is
+refused with nothing sent, naming which it was. With no ``--at`` the
 series starts when the link is open (:data:`START_LEAD_NS` later, so that the first packet is
 built ahead of its slot); a ``--until`` window then shrinks by the time the open took, and one
 left no longer than the period is refused (nothing is sent), as it is when typed.
@@ -311,6 +312,23 @@ class SendPlan:
         return self.repeat if slots is None else min(self.repeat, slots)
 
     @property
+    def last_start_ns(self) -> int | None:
+        """The last wall-clock instant at which the series, once ready, still has what it was
+        accepted for ahead of it: the last slot of an ``--at`` window (not more than half a
+        period ago), or with no ``--at`` more than one period before ``--until``. ``None`` when
+        the clock closes no window."""
+        every, start = self.every_ns, self.start_wall_ns
+        if every is None:
+            return None
+        if start is None:
+            until = self.until_wall_ns
+            return None if until is None else until - START_LEAD_NS - every - 1
+        window = self.window_ns(start)
+        if window is None:
+            return None
+        return start + (slots_in(window, every) - 1) * every + every // 2
+
+    @property
     def mode(self) -> str:
         if self.every_ns is not None:
             return "every"
@@ -423,37 +441,50 @@ async def wait_for_wall(clock: Clock, target_wall_ns: int, fine_ns: int = WALL_F
         await clock.sleep(min((remaining - fine_ns // 2) / NS, WALL_SLICE_S))
 
 
-def check_open_window(plan: SendPlan, start_wall_ns: int) -> None:
-    """``IB-CLI-001``, with nothing sent, when ``plan`` has no ``--at`` and its ``--until`` window,
-    which starts at ``start_wall_ns``, is not longer than ``--every``: the link took the time the
-    window was accepted with (see the module's "The start")."""
-    every, until = plan.every_ns, plan.until_wall_ns
-    if every is None or plan.start_wall_ns is not None or until is None:
+def check_open_window(
+    plan: SendPlan, now_wall_ns: int, during: str = "the link opened", spent: str = ""
+) -> None:
+    """``IB-CLI-001``, with nothing sent, when the window of ``plan`` was accepted and is over at
+    ``now_wall_ns`` (:attr:`SendPlan.last_start_ns`). ``during`` says what took the time, and
+    ``spent`` what is used up although nothing was sent."""
+    last = plan.last_start_ns
+    if last is None or now_wall_ns <= last:
         return
-    window = until - start_wall_ns
-    if window <= every:
+    if plan.start_wall_ns is None:
+        assert plan.until_wall_ns is not None and plan.every_ns is not None
+        left = max(plan.until_wall_ns - now_wall_ns - START_LEAD_NS, 0)
         raise _usage(
-            f"--until {iso_utc(until)} leaves {fmt_ns(max(window, 0))} once the "
-            f"link is open, not longer than --every {fmt_ns(every)}: nothing was sent; give a "
-            "later --until, or --for"
+            f"--until {iso_utc(plan.until_wall_ns)} left {fmt_ns(left)} once {during}, not longer "
+            f"than --every {fmt_ns(plan.every_ns)}: nothing was sent{spent}; give a later "
+            "--until, or --for"
         )
+    raise _usage(
+        f"the window of the series passed while {during}: nothing was sent{spent}; "
+        "give a later --at"
+    )
 
 
-async def start_grid(plan: SendPlan, clock: Clock) -> Grid:
+async def start_grid(
+    plan: SendPlan, clock: Clock, *, during: str = "the link opened", spent: str = ""
+) -> Grid:
     """Wait for the start of ``plan`` (to within a second; the pacer waits out the rest) and fix
-    its slots. ``IB-CLI-001``, with nothing sent, when the link opened too late for the window
-    to hold what the plan was accepted for (see the module's "The start")."""
+    its slots. ``IB-CLI-001``, with nothing sent, when it comes too late for the window to hold
+    what the plan was accepted for (see the module's "The start" and :func:`check_open_window`,
+    also for ``during`` and ``spent``)."""
     every = plan.every_ns
     cap = plan.repeat if plan.repeat is not None else (1 if every is None else None)
+    now_wall = clock.wall_ns()
     if plan.start_wall_ns is not None:
         start_wall = plan.start_wall_ns
         start_mono = await wait_for_wall(clock, start_wall)
+        # on the monotonic clock from here, as the slots are
+        now_wall = start_wall + clock.mono_ns() - start_mono
     else:
-        start_wall = clock.wall_ns() + START_LEAD_NS
+        start_wall = now_wall + START_LEAD_NS
         start_mono = clock.mono_ns() + START_LEAD_NS
-    check_open_window(plan, start_wall)
+    check_open_window(plan, now_wall, during, spent)
     window = plan.window_ns(start_wall)
-    grid = Grid(
+    return Grid(
         start_mono,
         start_wall,
         every,
@@ -461,12 +492,6 @@ async def start_grid(plan: SendPlan, clock: Clock) -> Grid:
         cap,
         plan.start_wall_ns is not None,
     )
-    if every is not None and not grid.in_window(grid.nearest(clock.mono_ns())):
-        raise _usage(
-            "the window of the series passed while the link opened: nothing was sent; "
-            "give a later --at"
-        )
-    return grid
 
 
 # -- the account of a series ------------------------------------------------------------------
