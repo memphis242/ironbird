@@ -14,12 +14,14 @@ import time
 import unicodedata
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from ironbird.errors import Code, IronbirdError
 from ironbird.fsops import REAL_FS
 from ironbird.recording import format as fmt
+from ironbird.recording import reader as reader_module
 from ironbird.recording import writer as writer_module
 from ironbird.recording.defs import read_head
 from ironbird.recording.export import FORMULA_LEAD, safe_cell
@@ -447,17 +449,26 @@ def test_an_internal_stop_still_writes_the_frames_buffered_before_it(
     assert stats.unwritten_frames == 0
 
 
-def test_a_brief_exclusive_probe_does_not_make_a_closed_part_look_live(tmp_path: Path) -> None:
+def test_a_brief_exclusive_probe_does_not_make_a_closed_part_look_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The probe ends while the reader waits to retry: the wait itself releases the lock, so the
+    test does not depend on how soon either side runs."""
     import fcntl
-    import threading
 
     rec = split_recording(tmp_path / "run1", split_s=10.0, frames=25)
     fd = os.open(rec.parts[1], os.O_RDONLY)
+    waits: list[float] = []
+
+    def end_the_probe(seconds: float) -> None:
+        waits.append(seconds)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        threading.Timer(0.002, fcntl.flock, (fd, fcntl.LOCK_UN)).start()
+        monkeypatch.setattr(reader_module, "time", SimpleNamespace(sleep=end_the_probe))
         with RecordingReader(rec.parts[1]) as reader:
-            assert not reader.writer_active
+            assert not reader.writer_active and reader.locked
+        assert len(waits) == 1 and waits[0] > 0  # one refusal, then a pause and the lock
     finally:
-        time.sleep(0.01)
         os.close(fd)
