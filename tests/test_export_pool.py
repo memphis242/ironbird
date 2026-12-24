@@ -89,7 +89,36 @@ def test_a_clean_recording_exports_the_same_in_every_format(clean: Path, fmt: Ex
     pooled = run_export(clean, fmt, jobs=JOBS)
     assert_same(single, pooled)
     assert single.result is not None and single.result.rows > 2000
-    assert pooled.report.ranges > 20 and pooled.report.reruns == 0
+    assert pooled.report.ranges > 20
+    # Only the last range may be read again: when nothing but the file's last record begins in it
+    # (see the test below). Where the file ends relative to the ranges depends on how fast it was
+    # recorded: the recorder marks each drift of the frame times from its own clock.
+    assert pooled.report.reruns <= 1
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_a_last_range_with_only_the_last_record_is_read_again_and_exports_the_same(
+    tmp_path: Path, fmt: ExportFormat
+) -> None:
+    """A guess is a record followed by another valid one, so the last record of a file is never
+    one: a last range in which only that record begins is read again from the walk."""
+    path = tmp_path / "tail.ibrec"
+    for count in range(1200, 1300):
+        builder = builder_recording(count)
+        write_builder(builder, path)
+        with RecordingReader(path) as reader:
+            body, size = reader.body_start, reader.size()
+        edge = body + (size - body - 1) // RANGE * RANGE
+        before_last, last = frame_offsets(builder)[-2:]
+        if before_last < edge <= last:
+            break
+    else:
+        pytest.fail("no recording ends with one record in its last range")
+    single = run_export(path, fmt, jobs=1)
+    pooled = run_export(path, fmt, jobs=JOBS)
+    assert_same(single, pooled)
+    assert single.result is not None and single.result.rows == count
+    assert pooled.report.reruns == 1
 
 
 @pytest.mark.parametrize(
